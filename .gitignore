@@ -1,3 +1,16 @@
+# Build output
+build/
+
+# Model weights and converted files (large; regenerate with tools/convert.py)
+*.bin
+*.safetensors
+weights/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
 # Prerequisites
 *.d
 
