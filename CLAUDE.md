@@ -36,8 +36,9 @@ README.md
 ## Phases (do in order; do not skip ahead)
 
 ### Phase 1: Correct single-request engine
-- Weight conversion + loader
-- Naive CUDA kernels: matmul, RMSNorm, RoPE, softmax, SiLU, embedding lookup
+- Weight conversion + loader (loader exposes host pointers; GPU upload added with the first CUDA code)
+- CPU reference implementation of the full forward pass in plain C++, matching Hugging Face logits, before any CUDA. It is the per-kernel reference for the CUDA kernels.
+- Naive CUDA kernels: matmul, RMSNorm, RoPE, softmax, SiLU, embedding lookup, each tested against the CPU reference
 - Full forward pass + greedy and top-p sampling
 - Simple contiguous KV cache
 - Test: logits match Hugging Face reference within tolerance (report max abs error) for several prompts
