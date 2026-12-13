@@ -8,6 +8,7 @@ A running log of major decisions and the tradeoff behind each one. Newest decisi
 - **Choice:** `meta-llama/Llama-3.2-1B` (base, not Instruct). Fallback: TinyLlama 1.1B.
 - **Why:** The base model is the standard choice for the Phase 5 perplexity eval, and logit tests are simpler without a chat template.
 - **Tradeoff:** Its free-form output is less polished than Instruct's for demos. The weight format handles both models, so we could switch later.
+- **Status (2026-12-13):** Llama 3.2 access is pending. Until it arrives we build and test on `TinyLlama/TinyLlama-1.1B-Chat-v1.0` (revision `fe8a4ea1ffedaf415f4da2f062534de366a451e6`). It differs from Llama 3.2 in ways the format already covers: 22 layers, 4 KV heads, MLP width 5632, 32k vocab, untied `lm_head`, rope_theta 10000, and no RoPE scaling.
 
 ### D2. Precision: fp32 first, fp16 before benchmarking
 - **Choice:** Phase 1 stores weights in fp32 and computes in fp32. A separate later commit adds fp16 weights with fp32 accumulation, before the Phase 2 benchmarks.
@@ -65,6 +66,8 @@ The file has three parts:
 | 84 | 4 | i32 | tied_embeddings (1 = no lm_head tensor; reuse embed_tokens) | 1 |
 | 88 | 4 | u32 | n_tensors | 146 |
 
+When `rope_scaling_type` is 0, the four fields after it (`rope_factor` through `rope_orig_max_pos`) are written as 0 and readers ignore them. Float fields hold the f32-rounded value: `norm_eps` = 1e-5 is stored as 9.99999975e-06. This matches HF, which adds eps to an fp32 tensor and so effectively uses it as f32 too.
+
 Readers read each field from its fixed offset with `memcpy`. They never cast the raw bytes to a struct, so compiler struct padding cannot change the layout.
 
 **Tensor table.** It starts at byte 92 and holds `n_tensors` variable-length entries back to back:
@@ -78,9 +81,10 @@ u64  offset            bytes from data_offset (NOT from file start); multiple of
 u64  nbytes            == product(shape) * sizeof(dtype)
 ```
 
-**Data section.** It holds raw tensor bytes in table order: `embed_tokens`, then layers 0..15 (input_layernorm, q, k, v, o, post_attention_layernorm, gate, up, down), then `model.norm`. Each tensor starts at a multiple of 256 bytes, and gaps are zero-filled. Tensors are row-major: element `[r][c]` of a `[rows, cols]` tensor is at `offset + (r*cols + c) * sizeof(dtype)`. Linear weights keep HF's `[out_features, in_features]` layout. Q/K are **not** permuted: RoPE uses HF's rotate_half convention (dimension d pairs with dimension d + head_dim/2 within each head).
+**Data section.** It holds raw tensor bytes in table order: `embed_tokens`, then layers 0..n_layers-1 (input_layernorm, q, k, v, o, post_attention_layernorm, gate, up, down), then `model.norm`, then `lm_head.weight` only if `tied_embeddings == 0`. Each tensor starts at a multiple of 256 bytes, and gaps are zero-filled. Tensors are row-major: element `[r][c]` of a `[rows, cols]` tensor is at `offset + (r*cols + c) * sizeof(dtype)`. Linear weights keep HF's `[out_features, in_features]` layout. Q/K are **not** permuted: RoPE uses HF's rotate_half convention (dimension d pairs with dimension d + head_dim/2 within each head).
 
-**Llama 3.2 1B in fp32:** 146 tensors, 1,235,814,400 parameters, data section 4,943,257,600 bytes.
+**Llama 3.2 1B in fp32:** 146 tensors, 1,235,814,400 parameters, data section 4,943,257,600 bytes (computed from the config; to be confirmed by the converter once we have access).
+**TinyLlama 1.1B in fp32:** 201 tensors, 1,100,048,384 parameters, data_offset 16,384, file 4,400,209,920 bytes (confirmed by `tools/convert.py` and `tools/llmbin.py`).
 
 | Tensor | Shape | Bytes (fp32) |
 |---|---|---|
@@ -107,6 +111,13 @@ u64  nbytes            == product(shape) * sizeof(dtype)
 - **Tradeoff:** Reading copies 4.94 GB into RAM and takes seconds. mmap would avoid the copy and load pages lazily, but needs two platform backends (POSIX `mmap`, Win32 `MapViewOfFile`). Every pointer is `base + offset`, so switching to mmap later only changes how `base` is obtained. Chunked upload avoids pinning 5 GB of host RAM, which can fail or degrade a Kaggle VM.
 
 ### D8. Build and tests
-- **Choice:** CMake, C++17, with warnings enabled. CUDA is **not** enabled in the build until the first CUDA code lands (D4). C++ unit tests use a tiny in-house harness (`tests/test_framework.h`) registered with CTest.
+- **Choice:** CMake, C++17, with warnings enabled. CUDA is **not** enabled in the build until the first CUDA code lands (D4). C++ unit tests use a tiny in-house harness (`tests/test_framework.h`) registered with CTest. Python tests run with pytest from a project `.venv` with pinned packages (`requirements.txt`).
 - **Why:** The build should only contain code paths we can build and test. The harness avoids a third-party dependency for a few dozen tests.
 - **Tradeoff:** The harness has no fixtures or parametrized tests. If we end up needing them, we switch to GoogleTest.
+
+### D9. Converter implementation
+- **Choice:** `tools/llmbin.py` is the one Python definition of the format: constants, `expected_tensors(config)`, a reader that runs every D6 validation check, and an inspector (`python tools/llmbin.py file.bin`). `tools/convert.py` writes the format. It parses safetensors headers itself and converts one tensor at a time.
+- **Why parse safetensors ourselves:** numpy has no bf16 dtype, so the safetensors numpy loader cannot read Llama weights. The format is simple: a u64 length, a JSON header, then raw bytes. Parsing it ourselves also lets us stream one tensor at a time (peak RAM is about one tensor). Tests compare our output against the official `safetensors` library with torch, so our parser is never only checked against itself.
+- **Strict about input:** it rejects any model_type other than llama, activations other than SiLU, biases, unknown RoPE scaling, a missing `rope_theta` (no silent default), and missing, extra or wrong-shaped tensors. A tied checkpoint that still stores an `lm_head` is accepted only if it is byte-identical to the embedding.
+- **Safe output:** it writes to `<out>.tmp`, renames at the end, then re-reads and validates the result.
+- **Tradeoff:** We maintain a small safetensors parser. In exchange the converter's only runtime dependency is numpy (plus huggingface_hub for downloading).
