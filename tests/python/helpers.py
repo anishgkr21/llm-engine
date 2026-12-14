@@ -39,6 +39,65 @@ REAL_MODELS = {
 }
 
 
+# Fixed test prompts (DESIGN.md D13). Encoded in Python with the model's HF tokenizer,
+# BOS included; the same IDs go to HF and to the C++ engine.
+PROMPTS = {
+    "short": "The capital of France is",
+    "paragraph": (
+        "The history of the printing press begins in the fifteenth century, when Johannes "
+        "Gutenberg combined movable metal type, oil-based ink, and a wooden screw press into a "
+        "system that could produce books far faster than hand copying. Within fifty years, "
+        "presses were operating in more than two hundred European cities, and the price of books "
+        "fell sharply. Historians still debate how much this changed literacy, religion, and "
+        "science, but few doubt that it changed how ideas spread."
+    ),
+    "unicode": "Café naïve résumé — 東京 は 美しい. Привет, мир! 🦙🚀 x² ≤ ∞",
+}
+
+HF_REFERENCE_SCRIPT = Path(__file__).with_name("hf_reference.py")
+
+
+def hf_snapshot(repo: str) -> Path:
+    """Local HF snapshot directory for repo. Raises if it is not in the cache."""
+    from huggingface_hub import snapshot_download
+    return Path(snapshot_download(repo, local_files_only=True,
+                                  allow_patterns=[*convert.HF_PATTERNS, "tokenizer*", "generation_config.json"]))
+
+
+def encode(snapshot: Path, text: str) -> list[int]:
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(snapshot).encode(text)  # adds BOS
+
+
+def run_hf_reference(snapshot: Path, token_ids: list[int], out_dir: Path) -> Path:
+    """Run tests/python/hf_reference.py in a separate process (RAM: see DESIGN.md D13)."""
+    import subprocess
+    import sys
+    r = subprocess.run(
+        [sys.executable, str(HF_REFERENCE_SCRIPT), "--model", str(snapshot),
+         "--tokens", ",".join(map(str, token_ids)), "--out", str(out_dir)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        raise RuntimeError(f"hf_reference.py failed:\n{r.stderr[-4000:]}")
+    return out_dir
+
+
+class Reference:
+    """Lazy view of a hf_reference.py output directory."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.meta = json.loads((path / "meta.json").read_text())
+        self.token_ids: list[int] = self.meta["token_ids"]
+        self.n_layers: int = self.meta["n_layers"]
+
+    def __getitem__(self, name: str) -> np.ndarray:
+        return np.load(self.path / f"{name}.npy")
+
+    def names(self) -> list[str]:
+        return list(self.meta["shapes"])
+
+
 def make_checkpoint(d: Path, *, shards=1, dtype=torch.bfloat16, edit_tensors=None, **config_overrides) -> Path:
     """Write a tiny random Llama checkpoint (config.json + safetensors shards) into d."""
     hf = {**TINY_HF_CONFIG, **config_overrides}

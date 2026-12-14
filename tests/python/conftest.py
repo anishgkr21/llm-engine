@@ -37,3 +37,29 @@ def converted_model(tmp_path_factory):
     gc.collect()  # release numpy memory maps so Windows can delete the files
     for _, out in cache.values():
         out.unlink(missing_ok=True)
+
+
+@pytest.fixture(scope="session")
+def hf_reference(tmp_path_factory):
+    """hf_reference(repo, prompt_name) -> helpers.Reference.
+
+    Runs the HF reference dumper once per (model, prompt) per test session, in a
+    separate process. Skips if the checkpoint is not in the local HF cache.
+    """
+    from helpers import PROMPTS, Reference, encode, hf_snapshot, run_hf_reference
+
+    cache: dict = {}
+
+    def get(repo: str, prompt: str):
+        key = (repo, prompt)
+        if key not in cache:
+            try:
+                snap = hf_snapshot(repo)
+            except Exception:
+                pytest.skip(f"{repo} is not in the local Hugging Face cache")
+            ids = encode(snap, PROMPTS[prompt])
+            out = tmp_path_factory.mktemp("hfref")
+            cache[key] = Reference(run_hf_reference(snap, ids, out))
+        return cache[key]
+
+    return get
