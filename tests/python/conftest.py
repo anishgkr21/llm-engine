@@ -1,5 +1,39 @@
+import gc
 import sys
 from pathlib import Path
 
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
 # Make tools/ importable (convert.py, llmbin.py) without packaging it.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+sys.path.insert(0, str(REPO / "tools"))
+
+
+@pytest.fixture(scope="session")
+def converted_model(tmp_path_factory):
+    """converted_model(repo) -> (hf_snapshot_dir, model.bin path).
+
+    Converts each real checkpoint at most once per test session, and deletes the
+    multi-GB outputs at the end. Skips if the checkpoint is not in the local HF cache.
+    """
+    import convert
+    from huggingface_hub import snapshot_download
+
+    cache: dict = {}
+
+    def get(repo: str):
+        if repo not in cache:
+            try:
+                src = Path(snapshot_download(repo, allow_patterns=convert.HF_PATTERNS,
+                                             local_files_only=True))
+            except Exception:
+                pytest.skip(f"{repo} is not in the local Hugging Face cache")
+            out = tmp_path_factory.mktemp("real") / "model.bin"
+            convert.convert(src, out, log=None)
+            cache[repo] = (src, out)
+        return cache[repo]
+
+    yield get
+    gc.collect()  # release numpy memory maps so Windows can delete the files
+    for _, out in cache.values():
+        out.unlink(missing_ok=True)

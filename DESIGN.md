@@ -8,6 +8,7 @@ A running log of major decisions and the tradeoff behind each one. Newest decisi
 - **Choice:** `meta-llama/Llama-3.2-1B` (base, not Instruct). Fallback: TinyLlama 1.1B.
 - **Why:** The base model is the standard choice for the Phase 5 perplexity eval, and logit tests are simpler without a chat template.
 - **Tradeoff:** Its free-form output is less polished than Instruct's for demos. The weight format handles both models, so we could switch later.
+- **Status (2026-12-14):** Llama 3.2 access granted. Converted and tested at revision `4e20de362430cd3b72f300e6b0f18e50e7166e08`. The checkpoint is bf16 and stores no `lm_head` (tied). TinyLlama stays in the test suite as a second, untied model.
 - **Status (2026-12-13):** Llama 3.2 access is pending. Until it arrives we build and test on `TinyLlama/TinyLlama-1.1B-Chat-v1.0` (revision `fe8a4ea1ffedaf415f4da2f062534de366a451e6`). It differs from Llama 3.2 in ways the format already covers: 22 layers, 4 KV heads, MLP width 5632, 32k vocab, untied `lm_head`, rope_theta 10000, and no RoPE scaling.
 
 ### D2. Precision: fp32 first, fp16 before benchmarking
@@ -83,7 +84,7 @@ u64  nbytes            == product(shape) * sizeof(dtype)
 
 **Data section.** It holds raw tensor bytes in table order: `embed_tokens`, then layers 0..n_layers-1 (input_layernorm, q, k, v, o, post_attention_layernorm, gate, up, down), then `model.norm`, then `lm_head.weight` only if `tied_embeddings == 0`. Each tensor starts at a multiple of 256 bytes, and gaps are zero-filled. Tensors are row-major: element `[r][c]` of a `[rows, cols]` tensor is at `offset + (r*cols + c) * sizeof(dtype)`. Linear weights keep HF's `[out_features, in_features]` layout. Q/K are **not** permuted: RoPE uses HF's rotate_half convention (dimension d pairs with dimension d + head_dim/2 within each head).
 
-**Llama 3.2 1B in fp32:** 146 tensors, 1,235,814,400 parameters, data section 4,943,257,600 bytes (computed from the config; to be confirmed by the converter once we have access).
+**Llama 3.2 1B in fp32:** 146 tensors, 1,235,814,400 parameters, data section 4,943,257,600 bytes, data_offset 12,288, file 4,943,269,888 bytes (confirmed by `tools/convert.py`; the header's RoPE-scaling and tied fields are checked at their raw byte offsets in `test_roundtrip_real_model`).
 **TinyLlama 1.1B in fp32:** 201 tensors, 1,100,048,384 parameters, data_offset 16,384, file 4,400,209,920 bytes (confirmed by `tools/convert.py` and `tools/llmbin.py`).
 
 | Tensor | Shape | Bytes (fp32) |

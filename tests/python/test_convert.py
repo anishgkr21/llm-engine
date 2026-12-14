@@ -1,77 +1,24 @@
-"""Tests for tools/convert.py and tools/llmbin.py (DESIGN.md D6, D9).
+"""Tests for tools/convert.py (DESIGN.md D6, D9).
 
 Reference values come from the official safetensors library + torch, never from our own
 safetensors parser, so the converter is checked against an independent implementation.
+Reader validation (llmbin.py and the C++ loader) is tested in test_loader.py.
 """
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import struct
-from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
 
 import convert
 import llmbin
-
-# ---------------------------------------------------------------- helpers
-
-TINY_HF_CONFIG = dict(
-    model_type="llama", hidden_act="silu",
-    hidden_size=8, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
-    intermediate_size=16, vocab_size=10, max_position_embeddings=64,
-    rms_norm_eps=1e-5, rope_theta=10000.0, rope_scaling=None, tie_word_embeddings=False,
-)
-LLAMA3_SCALING = dict(rope_type="llama3", factor=32.0, low_freq_factor=1.0,
-                      high_freq_factor=4.0, original_max_position_embeddings=8192)
-
-
-def make_checkpoint(d: Path, *, shards=1, dtype=torch.bfloat16, edit_tensors=None, **config_overrides) -> Path:
-    """Write a tiny random Llama checkpoint (config.json + safetensors shards) into d."""
-    hf = {**TINY_HF_CONFIG, **config_overrides}
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "config.json").write_text(json.dumps(hf))
-    gen = torch.Generator().manual_seed(0)
-    tensors = {name: torch.randn(shape, generator=gen).to(dtype)
-               for name, shape in llmbin.expected_tensors(convert.config_from_hf(hf))}
-    if edit_tensors:
-        edit_tensors(tensors)
-    names = list(tensors)
-    for s in range(shards):
-        part = {n: tensors[n] for n in names[s::shards]}
-        save_file(part, str(d / f"model-{s:05d}-of-{shards:05d}.safetensors"))
-    return d
-
-
-def reference_tensors(model_dir: Path):
-    """Yield (name, f32 numpy array) using the official safetensors library."""
-    for path in sorted(model_dir.glob("*.safetensors")):
-        with safe_open(str(path), framework="pt") as f:
-            for name in f.keys():
-                yield name, f.get_tensor(name).to(torch.float32).numpy()
-
-
-def assert_bitwise_equal(actual: np.ndarray, expected: np.ndarray, name: str):
-    assert actual.shape == expected.shape, name
-    # Compare bit patterns, so -0.0 vs 0.0 and NaN payloads count as differences.
-    assert np.array_equal(np.asarray(actual).view("<u4"), expected.astype("<f4").view("<u4")), name
-
-
-def field_pos(buf: bytes, tensor_name: str, field: str) -> int:
-    """Byte position of a tensor table entry's 'offset' or 'nbytes' field."""
-    name = tensor_name.encode()
-    start = buf.index(struct.pack("<H", len(name)) + name) + 2 + len(name)
-    (ndim,) = struct.unpack_from("<I", buf, start + 4)
-    pos = start + 8 + 8 * ndim
-    return pos if field == "offset" else pos + 8
-
+from helpers import (LLAMA3_SCALING, REAL_MODELS, TINY_HF_CONFIG, assert_bitwise_equal,
+                     make_checkpoint, raw_rope_and_tied_fields, reference_tensors)
 
 # ---------------------------------------------------------------- dtype conversion
 
@@ -204,92 +151,77 @@ def test_config_reads_nested_rope_parameters():
     assert cfg.rope_theta == 500000.0 and cfg.rope_scaling_type == llmbin.ROPE_SCALING_LLAMA3
 
 
+# ---------------------------------------------------------------- real checkpoints
+
+@pytest.mark.parametrize("repo", list(REAL_MODELS))
+def test_roundtrip_real_model(converted_model, repo):
+    src, out = converted_model(repo)
+    m = llmbin.read(out)
+    expected = REAL_MODELS[repo]
+    assert len(m.tensors) == expected["n_tensors"]
+    assert sum(t.numel for t in m.tensors.values()) == expected["params"]
+    assert m.config == convert.config_from_hf(json.loads((src / "config.json").read_text()))
+    # Read straight from the documented byte offsets, not through llmbin.
+    assert raw_rope_and_tied_fields(out) == expected["header"]
+    assert ("lm_head.weight" in m.tensors) == (not m.config.tied_embeddings)
+
+    seen = set()
+    for name, ref in reference_tensors(src):
+        if name not in m.tensors:
+            # Only allowed case: a tied checkpoint that also stores lm_head. The converter
+            # dropped it after checking it equals the embedding; check that too.
+            assert name == "lm_head.weight" and m.config.tied_embeddings
+            name = "model.embed_tokens.weight"
+        arr = m.array(name)
+        assert_bitwise_equal(arr, ref, name)
+        del arr
+        seen.add(name)
+    assert seen == set(m.tensors)
+
+
 # ---------------------------------------------------------------- reader rejects bad files
 
+from helpers import corrupt, field_pos  # noqa: E402
+
+
 @pytest.fixture
-def good_file(tmp_path) -> Path:
+def good_file(tmp_path):
     out = tmp_path / "model.bin"
     convert.convert(make_checkpoint(tmp_path / "hf"), out, log=None)
     return out
 
 
-def _corrupt(path: Path, pos: int, data: bytes):
-    b = bytearray(path.read_bytes())
-    b[pos:pos + len(data)] = data
-    path.write_bytes(bytes(b))
-
-
 def test_reader_rejects_bad_magic(good_file):
-    _corrupt(good_file, 0, b"GGUF")
+    corrupt(good_file, 0, b"GGUF")
     with pytest.raises(llmbin.FormatError, match="bad magic"):
         llmbin.read(good_file)
 
 
 def test_reader_rejects_unknown_version(good_file):
-    _corrupt(good_file, 8, struct.pack("<I", 2))
+    corrupt(good_file, 8, struct.pack("<I", 2))
     with pytest.raises(llmbin.FormatError, match="unsupported version 2"):
         llmbin.read(good_file)
 
 
 def test_reader_rejects_truncated_file(good_file):
-    b = good_file.read_bytes()
-    good_file.write_bytes(b[:-4])
+    good_file.write_bytes(good_file.read_bytes()[:-4])
     with pytest.raises(llmbin.FormatError, match="lm_head.weight: ends at"):
         llmbin.read(good_file)
 
 
 def test_reader_rejects_misaligned_offset(good_file):
-    pos = field_pos(good_file.read_bytes(), "model.norm.weight", "offset")
-    _corrupt(good_file, pos, struct.pack("<Q", 4))
+    corrupt(good_file, field_pos(good_file.read_bytes(), "model.norm.weight", "offset"), struct.pack("<Q", 4))
     with pytest.raises(llmbin.FormatError, match="not a multiple of 256"):
         llmbin.read(good_file)
 
 
 def test_reader_rejects_overlapping_tensors(good_file):
-    pos = field_pos(good_file.read_bytes(), "model.norm.weight", "offset")
-    _corrupt(good_file, pos, struct.pack("<Q", 0))  # aligned, but on top of embed_tokens
+    corrupt(good_file, field_pos(good_file.read_bytes(), "model.norm.weight", "offset"), struct.pack("<Q", 0))
     with pytest.raises(llmbin.FormatError, match="overlaps"):
         llmbin.read(good_file)
 
 
 def test_reader_rejects_wrong_nbytes(good_file):
-    pos = field_pos(good_file.read_bytes(), "model.norm.weight", "nbytes")
-    _corrupt(good_file, pos, struct.pack("<Q", 12))
+    corrupt(good_file, field_pos(good_file.read_bytes(), "model.norm.weight", "nbytes"), struct.pack("<Q", 12))
     with pytest.raises(llmbin.FormatError, match="nbytes=12"):
         llmbin.read(good_file)
-
-
-# ---------------------------------------------------------------- real checkpoints
-
-# Expected values computed by hand from each model's published config (DESIGN.md D6),
-# so the test also checks our arithmetic, not just self-consistency.
-REAL_MODELS = {
-    "TinyLlama/TinyLlama-1.1B-Chat-v1.0": dict(n_tensors=201, params=1_100_048_384),
-}
-
-
-@pytest.mark.parametrize("repo", list(REAL_MODELS))
-def test_roundtrip_real_model(tmp_path, repo):
-    from huggingface_hub import snapshot_download
-    try:
-        src = Path(snapshot_download(repo, allow_patterns=convert.HF_PATTERNS, local_files_only=True))
-    except Exception:
-        pytest.skip(f"{repo} is not in the local Hugging Face cache")
-
-    out = tmp_path / "model.bin"
-    try:
-        convert.convert(src, out, log=None)
-        m = llmbin.read(out)
-        assert len(m.tensors) == REAL_MODELS[repo]["n_tensors"]
-        assert sum(t.numel for t in m.tensors.values()) == REAL_MODELS[repo]["params"]
-        assert m.config == convert.config_from_hf(json.loads((src / "config.json").read_text()))
-        seen = set()
-        for name, ref in reference_tensors(src):
-            arr = m.array(name)
-            assert_bitwise_equal(arr, ref, name)
-            del arr
-            seen.add(name)
-        assert seen == set(m.tensors)
-    finally:
-        gc.collect()  # release memory maps so Windows can delete the 4+ GB file
-        out.unlink(missing_ok=True)
