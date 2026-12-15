@@ -64,6 +64,43 @@ def hf_snapshot(repo: str) -> Path:
                                   allow_patterns=[*convert.HF_PATTERNS, "tokenizer*", "generation_config.json"]))
 
 
+def hf_tensor(repo: str, name: str) -> torch.Tensor:
+    """A weight straight from the checkpoint's safetensors, upcast to f32 (exact)."""
+    for path in sorted(hf_snapshot(repo).glob("*.safetensors")):
+        with safe_open(str(path), framework="pt") as f:
+            if name in f.keys():
+                return f.get_tensor(name).to(torch.float32)
+    raise KeyError(name)
+
+
+def ulp_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Distance between f32 values in units in the last place (0 = identical bits)."""
+    def ordered(x):
+        i = np.ascontiguousarray(x, dtype=np.float32).view(np.int32).astype(np.int64)
+        return np.where(i < 0, -(i & 0x7FFFFFFF), i)  # monotonic map; -0.0 and +0.0 both -> 0
+    return np.abs(ordered(a) - ordered(b))
+
+
+def max_errors(actual: np.ndarray, ref: np.ndarray) -> tuple[float, float, float]:
+    """(max abs error, max |ref|, error / max |ref|)."""
+    err = float(np.abs(actual.astype(np.float64) - ref.astype(np.float64)).max())
+    scale = float(np.abs(ref).max())
+    return err, scale, err / scale if scale > 0 else err
+
+
+REPORTS_DIR = Path(__file__).resolve().parents[2] / "build" / "reports"
+
+
+def write_report(name: str, header: str, rows: list[str]) -> Path:
+    """Print an error table and save it to build/reports/<name>.txt (DESIGN.md D13)."""
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    text = "\n".join([header, *rows]) + "\n"
+    path = REPORTS_DIR / f"{name}.txt"
+    path.write_text(text, encoding="utf-8")
+    print(f"\n{name}:\n{text}")
+    return path
+
+
 def encode(snapshot: Path, text: str) -> list[int]:
     from transformers import AutoTokenizer
     return AutoTokenizer.from_pretrained(snapshot).encode(text)  # adds BOS

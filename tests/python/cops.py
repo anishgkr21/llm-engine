@@ -1,0 +1,72 @@
+"""ctypes bindings for the C ops bridge (src/kernels/c_api.h, DESIGN.md D13).
+
+Each wrapper takes numpy arrays, checks shapes on the Python side, allocates the
+output, and raises OpError with the C++ message if the op fails.
+
+Build first: cmake --build build   (or set LLM_BUILD_DIR).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from pathlib import Path
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[2]
+ABI_VERSION = 1  # must match LLM_ABI_VERSION in c_api.h
+LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
+
+_F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
+_I32 = np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS")
+_c_int, _c_float = ctypes.c_int, ctypes.c_float
+
+
+class OpError(RuntimeError):
+    """A C op returned an error code."""
+
+
+def find_library() -> Path | None:
+    build = Path(os.environ.get("LLM_BUILD_DIR", REPO / "build"))
+    for name in LIB_NAMES:
+        if (build / name).is_file():
+            return build / name
+    return None
+
+
+class Ops:
+    def __init__(self, path: Path):
+        self.path = path
+        lib = ctypes.CDLL(str(path))
+        lib.llm_abi_version.argtypes, lib.llm_abi_version.restype = [], _c_int
+        lib.llm_last_error.argtypes, lib.llm_last_error.restype = [], ctypes.c_char_p
+        lib.llm_embed.argtypes = [_F32, _c_int, _c_int, _I32, _c_int, _F32]
+        lib.llm_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
+        for f in (lib.llm_embed, lib.llm_rmsnorm):
+            f.restype = _c_int
+        self.lib = lib
+        if lib.llm_abi_version() != ABI_VERSION:
+            raise OpError(f"{path}: ABI version {lib.llm_abi_version()}, expected {ABI_VERSION}")
+
+    def _check(self, rc: int) -> None:
+        if rc != 0:
+            raise OpError(self.lib.llm_last_error().decode())
+
+    def embed(self, table: np.ndarray, tokens) -> np.ndarray:
+        """table [vocab, dim] f32, tokens [T] -> [T, dim]."""
+        table = np.ascontiguousarray(table, dtype=np.float32)  # no copy if already f32 + contiguous
+        tokens = np.ascontiguousarray(tokens, dtype=np.int32)
+        assert table.ndim == 2 and tokens.ndim == 1
+        out = np.empty((tokens.size, table.shape[1]), dtype=np.float32)
+        self._check(self.lib.llm_embed(table, table.shape[0], table.shape[1], tokens, tokens.size, out))
+        return out
+
+    def rmsnorm(self, x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+        """x [T, dim], w [dim] -> [T, dim]."""
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        w = np.ascontiguousarray(w, dtype=np.float32)
+        assert x.ndim == 2 and w.shape == (x.shape[1],), (x.shape, w.shape)
+        out = np.empty_like(x)
+        self._check(self.lib.llm_rmsnorm(x, w, x.shape[0], x.shape[1], eps, out))
+        return out

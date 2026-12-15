@@ -12,22 +12,12 @@ import json
 import numpy as np
 import pytest
 import torch
-from safetensors import safe_open
 
-from helpers import hf_snapshot
+from helpers import hf_snapshot, hf_tensor
 from hf_reference import GLOBAL_CHECKPOINTS, LAYER_CHECKPOINTS, layer_name
 
 MODELS = ["meta-llama/Llama-3.2-1B", "TinyLlama/TinyLlama-1.1B-Chat-v1.0"]
 CASES = [(m, p) for m in MODELS for p in ["short", "paragraph"]]
-
-
-def hf_tensor(repo: str, name: str) -> torch.Tensor:
-    """A weight straight from the checkpoint's safetensors, upcast to f32 (exact)."""
-    for path in sorted(hf_snapshot(repo).glob("*.safetensors")):
-        with safe_open(str(path), framework="pt") as f:
-            if name in f.keys():
-                return f.get_tensor(name).to(torch.float32)
-    raise KeyError(name)
 
 
 def assert_bits_equal(a: np.ndarray, b: np.ndarray, what: str):
