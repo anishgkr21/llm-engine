@@ -1,0 +1,228 @@
+# Results
+
+A record of every result measured in this project so far. Every number below is copied from one of two sources:
+
+- **A report:** `build/reports/<name>.txt`, written by the pytest suite. Reports are overwritten on every run. All report values here come from the full run of **2026-12-16, 16:37–17:08**, which verified the code committed right afterwards as **`a6e3ae6`** (the working tree was identical). `build/` is not in git; run `pytest` to regenerate the reports.
+- **A DESIGN.md entry:** `Dn`. The date and commit are those of the commit that first recorded the number.
+
+Where a report and a DESIGN.md entry give the same result, the report's value is quoted exactly as printed, and the DESIGN.md entry is listed as where it was first measured.
+
+**Conventions**
+- *err/ref* is the maximum absolute error divided by the maximum absolute reference value, over the whole tensor.
+- *ULP* means units in the last place of an fp32 value.
+- *Reference:* Hugging Face `transformers` 5.27.1 with torch 2.15, fp32, `attn_implementation="eager"` (D10, D12).
+- *Machine:* the dev PC, Windows, MinGW g++ 7.3 with OpenMP 4.5, 8 threads (D13).
+- *Prompts (D13), BOS included in the token counts:*
+  - `short`: "The capital of France is". T = 6 for both models.
+  - `paragraph`: T = 92 (Llama), 101 (TinyLlama).
+  - `unicode`: T = 32 (Llama), 41 (TinyLlama).
+- *Models:*
+  - Llama 3.2 1B, revision `4e20de362430cd3b72f300e6b0f18e50e7166e08`
+  - TinyLlama 1.1B Chat, revision `fe8a4ea1ffedaf415f4da2f062534de366a451e6` (D1)
+
+## 1. Weight conversion
+
+| Result | Llama 3.2 1B (fp32) | TinyLlama 1.1B (fp32) |
+|---|---|---|
+| Tensors in model.bin | 146 | 201 |
+| Parameters | 1,235,814,400 | 1,100,048,384 |
+| Data section | 4,943,257,600 bytes | not recorded |
+| data_offset | 12,288 | 16,384 |
+| File size | 4,943,269,888 bytes | 4,400,209,920 bytes |
+| Source | D6 | D6 |
+| Measured | 2026-12-14, `d787821` | 2026-12-13, `3bcb8ee` |
+
+The Llama numbers were confirmed by `tools/convert.py`. The header's RoPE-scaling and tied-embedding fields were checked at their raw byte offsets by `test_roundtrip_real_model` (D6).
+
+## 2. Per-op accuracy
+
+The rows that cite reports were measured on 2026-12-16 at `a6e3ae6`. "First measured" names the commit where DESIGN.md first recorded the result.
+
+### Embedding lookup
+
+| Result | Model | Source | Measured |
+|---|---|---|---|
+| Bit-identical to HF | Llama 3.2 1B and TinyLlama | D13 | 2026-12-15, `efee151` |
+
+### RMSNorm (vs HF `LlamaRMSNorm`). First measured 2026-12-15, `efee151` (D13).
+
+| Result | Value | Model / input | Source |
+|---|---|---|---|
+| Random inputs, worst err/ref (9 cases: normal, tiny, large, outlier, zero rows) | 1.503e-07 (case `[5, 2048] large`) | synthetic | `rmsnorm_random_vs_hf.txt` |
+| Random inputs, worst ULP vs HF | 3 | synthetic | `rmsnorm_random_vs_hf.txt` |
+| ULP vs exact float64 (rounded to fp32): ours | 0 in all 9 cases | synthetic | `rmsnorm_ulp_vs_exact.txt` |
+| ULP vs exact float64: HF | up to 3 | synthetic | `rmsnorm_ulp_vs_exact.txt` |
+| Real activations, worst err/ref over all 33 RMSNorms | 1.831e-07 (`layer13.attn_norm`) | Llama 3.2 1B, paragraph | `rmsnorm_real_Llama-3.2-1B_paragraph_T92.txt` |
+| Real activations, worst err/ref over all 45 RMSNorms | 1.908e-07 (`layer11.attn_norm`) | TinyLlama, paragraph | `rmsnorm_real_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+
+### Matmul (vs `F.linear`). First measured 2026-12-15, `68ffb4d` (D13).
+
+| Result | Value | Model / input | Source |
+|---|---|---|---|
+| Random inputs at Llama shapes, worst err/ref (7 shapes) | 5.174e-07 (`[5, 8192] x [2048, 8192]^T`) | synthetic | `matmul_random_vs_f_linear.txt` |
+| Real activations, every matmul fed HF's input (q, k, v, o_proj, gate, up, down per layer, plus logits), worst err/ref | 8.240e-07 (`layer09.o_proj`) | Llama 3.2 1B, paragraph | `matmul_swiglu_real_Llama-3.2-1B_paragraph_T92.txt` |
+| Same, worst err/ref | 5.522e-07 (`layer00.k`) | TinyLlama, paragraph | `matmul_swiglu_real_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+| Logits matmul (lm_head), err/ref | 2.726e-07 (Llama), 2.993e-07 (TinyLlama) | paragraph | same two reports |
+| Within 1 ULP of float64 on well-conditioned outputs (\|y\| ≥ 1e-3 · Σ\|x·W\|) | yes | synthetic | D13 (2026-12-15, `68ffb4d`) |
+| Same bits for 1, 2, 3 and 8 threads | yes | synthetic | D13 (2026-12-15, `68ffb4d`) |
+
+### SwiGLU, silu(gate) · up (vs HF `F.silu`). First measured 2026-12-15, `68ffb4d` (D13).
+
+| Result | Value | Model / input | Source |
+|---|---|---|---|
+| Random inputs, err/ref | 1.593e-08 | synthetic | `silu_mul_random_vs_hf.txt` |
+| Random inputs, ULP vs exact: ours | 0 | synthetic | `silu_mul_random_vs_hf.txt` |
+| Random inputs, ULP vs exact: HF | 1572 (worst case) | synthetic | `silu_mul_random_vs_hf.txt` |
+| HF's 1572 ULP explained: at gate = −100, HF's fp32 `exp(100)` overflows and it returns 0, where the exact value is a subnormal 2.2e-42 | | synthetic | D13 |
+| HF ULP vs exact for \|gate\| ≤ 20 | ≤ 2 | synthetic | D13 |
+| Real activations, worst err/ref over every `mlp_act` | 1.017e-07 (`layer11.mlp_act`) | Llama 3.2 1B, paragraph | `matmul_swiglu_real_Llama-3.2-1B_paragraph_T92.txt` |
+| Same | 1.187e-07 (`layer18.mlp_act`) | TinyLlama, paragraph | `matmul_swiglu_real_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+
+### RoPE (vs HF `LlamaRotaryEmbedding` / `apply_rotary_pos_emb`). First measured 2026-12-15, `43bfa41` (D12).
+
+| Result | Value | Model / config | Source |
+|---|---|---|---|
+| `inv_freq` mismatches / max ULP vs HF's buffer | 0 / 0 for all six: Llama 3.2 1B (32 freqs), TinyLlama (32), llama3.1-8b-like (64), llama3.2-3b-like (64), unscaled head_dim 128 θ=1e4 (64), head_dim 96 with factor 16 / low 2 / high 8 / original 4096 / θ=1e6 (48) | real + synthetic configs | `rope_inv_freq_vs_hf.txt` |
+| cos/sin, positions 0–2047: max abs error, max ULP | 5.960e-08, 1 ULP for every config and both tables | Llama 3.2 1B, TinyLlama, llama3.1-8b-like | `rope_cos_sin_vs_hf_pos0-2047.txt` |
+| cos/sin, share of entries that differ (cos / sin) | 5.695% / 2.682% | Llama 3.2 1B | `rope_cos_sin_vs_hf_pos0-2047.txt` |
+| same | 5.153% / 4.919% | TinyLlama | `rope_cos_sin_vs_hf_pos0-2047.txt` |
+| same | 5.904% / 2.763% | llama3.1-8b-like (head_dim 128, factor 8) | `rope_cos_sin_vs_hf_pos0-2047.txt` |
+| Rotation with HF's cos/sin, bit-identical to HF | 32/32 q and k tensors | Llama 3.2 1B, paragraph | `rope_real_Llama-3.2-1B_paragraph_T92.txt` |
+| same | 44/44 | TinyLlama, paragraph | `rope_real_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+| Rotation with our cos/sin, worst err/ref | 1.137e-07 (`layer07.k_rope`) | Llama 3.2 1B, paragraph | `rope_real_Llama-3.2-1B_paragraph_T92.txt` |
+| same | 1.206e-07 (`layer05.k_rope`) | TinyLlama, paragraph | `rope_real_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+
+### Attention: causal grouped-query attention (vs HF `eager_attention_forward` with `repeat_kv`). First measured 2026-12-15, `74545bb` (D14).
+
+Random inputs (`attention_random_vs_hf.txt`, synthetic). Head counts are query heads / KV heads / head_dim:
+
+| Case | err/ref vs HF | ours vs exact float64 | HF vs exact float64 |
+|---|---|---|---|
+| prefill T7 32/8/64 | 1.502e-07 | 3.697e-08 | 1.425e-07 |
+| decode at position 50, 32/8/64 | 1.909e-07 | 4.464e-08 | 2.356e-07 |
+| 5-token chunk at position 20, 32/8/64 | 3.862e-07 | 3.211e-08 | 4.034e-07 |
+| MHA 8/8/32 | 1.118e-07 | 4.900e-08 | 1.246e-07 |
+| MQA 8/1/32 | 2.327e-07 | 3.320e-08 | 2.315e-07 |
+| TinyLlama shape 32/4/64 | 4.147e-07 | 2.972e-08 | 4.441e-07 |
+| 48 rows at position 2000, 32/8/64 | 7.177e-07 | 3.331e-08 | 7.242e-07 |
+| peaky scores (q, k ×4), 32/8/64 | 2.403e-06 | 3.039e-08 | 2.404e-06 |
+
+| Result | Value | Model / prompt | Source |
+|---|---|---|---|
+| Real activations (HF's q_rope and HF's cache in), worst err/ref over 16 layers | 1.104e-06 (`layer13.attn_out`) | Llama 3.2 1B, paragraph | `attention_real_Llama-3.2-1B_paragraph_T92.txt` |
+| same, over 22 layers | 8.469e-07 (`layer08.attn_out`) | TinyLlama, paragraph | `attention_real_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+| Last 3 rows computed from start_pos = T−3, bit-identical to full prefill | 16/16 layers (Llama), 22/22 layers (TinyLlama) | paragraph | both reports above |
+| KV cache filled through the C API (prefill T−3, then 3 single-token steps), read back bit-identical to HF's `DynamicCache` | yes, every layer | both models, paragraph | D14 (2026-12-15, `74545bb`) |
+| NaN in rows past the visible positions leaves the output unchanged | yes, bit for bit | synthetic | D14 (2026-12-15, `74545bb`) |
+| Same bits for 1, 2, 3 and 8 threads | yes | synthetic | D14 (2026-12-15, `74545bb`) |
+
+## 3. Full forward pass
+
+All values in this section were measured on 2026-12-16 at `a6e3ae6`. The forward-pass results were first measured at `344e3a6` (2026-12-15, D13).
+
+### End-to-end: our full forward pass vs HF at every checkpoint (tolerance err/ref ≤ 1e-4)
+
+Checkpoints per run: 294 for Llama (16 layers × 18 + 6 global), 402 for TinyLlama (22 × 18 + 6). Failing checkpoints: **0 in every run.**
+
+| Model | Prompt (T) | Worst err/ref (checkpoint) | Logits err/ref | Logits max abs error | Max \|logit\| (HF) | Top-1 equal to HF | Smallest HF top-2 gap (position) | Source |
+|---|---|---|---|---|---|---|---|---|
+| Llama 3.2 1B | short (6) | 2.022e-06 (`layer03.attn_out`) | 4.509e-07 | 1.001e-05 | 2.221e+01 | 6/6 | 5.748e-01 (1) | `forward_e2e_Llama-3.2-1B_short_T6.txt` |
+| Llama 3.2 1B | paragraph (92) | 2.459e-06 (`layer15.down`) | 1.022e-06 | 2.861e-05 | 2.798e+01 | 92/92 | 1.525e-02 (79) | `forward_e2e_Llama-3.2-1B_paragraph_T92.txt` |
+| Llama 3.2 1B | unicode (32) | 2.454e-06 (`layer09.attn_out`) | 7.170e-07 | 1.907e-05 | 2.660e+01 | 32/32 | 4.107e-02 (3) | `forward_e2e_Llama-3.2-1B_unicode_T32.txt` |
+| TinyLlama | short (6) | 1.545e-06 (`final_norm`) | 6.389e-07 | 1.287e-05 | 2.015e+01 | 6/6 | 7.513e-02 (1) | `forward_e2e_TinyLlama-1.1B-Chat-v1.0_short_T6.txt` |
+| TinyLlama | paragraph (101) | 5.384e-06 (`final_norm`) | 9.728e-07 | 2.480e-05 | 2.549e+01 | 101/101 | 1.534e-02 (14) | `forward_e2e_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+| TinyLlama | unicode (41) | 2.674e-06 (`final_norm`) | 8.505e-07 | 2.480e-05 | 2.915e+01 | 41/41 | 3.762e-03 (21) | `forward_e2e_TinyLlama-1.1B-Chat-v1.0_unicode_T41.txt` |
+
+Error at each layer's output (err/ref, paragraph prompt), first layer vs last layer:
+- Llama 3.2 1B: 3.991e-07 at `layer00.out`, 8.557e-07 at `layer15.out`.
+- TinyLlama: 2.335e-07 at `layer00.out`, 1.305e-06 at `layer21.out`.
+
+### Isolated: each layer fed HF's input for that layer (tolerance err/ref ≤ 1e-5)
+
+| Model | Prompt | Checkpoints | Failing | Worst err/ref (checkpoint) | Head (final_norm + logits from HF's last hidden state): logits err/ref | Source |
+|---|---|---|---|---|---|---|
+| Llama 3.2 1B | paragraph | 290 | 0 | 1.677e-06 (`layer04.attn_out`) | 2.726e-07 | `forward_isolated_Llama-3.2-1B_paragraph_T92.txt` |
+| TinyLlama | paragraph | 398 | 0 | 1.305e-06 (`layer21.out`) | 2.619e-07 | `forward_isolated_TinyLlama-1.1B-Chat-v1.0_paragraph_T101.txt` |
+
+### Prefill then decode (paragraph prompt: prefill T−4 tokens, then 4 single-token steps)
+
+| Model | Position | Step | Logits bit-identical to the full-prompt run | err/ref vs HF | Source |
+|---|---|---|---|---|---|
+| Llama 3.2 1B | 87 | prefill (last row) | yes | 4.359e-07 | `forward_decode_Llama-3.2-1B_paragraph.txt` |
+| Llama 3.2 1B | 88 | decode | yes | 4.573e-07 | same |
+| Llama 3.2 1B | 89 | decode | yes | 4.502e-07 | same |
+| Llama 3.2 1B | 90 | decode | yes | 3.677e-07 | same |
+| Llama 3.2 1B | 91 | decode | yes | 3.721e-07 | same |
+| TinyLlama | 96 | prefill (last row) | yes | 4.020e-07 | `forward_decode_TinyLlama-1.1B-Chat-v1.0_paragraph.txt` |
+| TinyLlama | 97 | decode | yes | 3.921e-07 | same |
+| TinyLlama | 98 | decode | yes | 4.079e-07 | same |
+| TinyLlama | 99 | decode | yes | 5.048e-07 | same |
+| TinyLlama | 100 | decode | yes | 5.776e-07 | same |
+
+### Tiny synthetic checkpoints (2 layers, random weights, 12 tokens; no download needed)
+
+| Variant | Checkpoints | Failing | Worst err/ref (checkpoint) | Logits err/ref | Source |
+|---|---|---|---|---|---|
+| untied, no RoPE scaling | 42 | 0 | 4.524e-07 (`layer01.mlp_act`) | 2.404e-07 | `forward_tiny_untied_unscaled.txt` |
+| tied, Llama 3 RoPE scaling | 42 | 0 | 1.093e-06 (`layer01.attn_out`) | 5.445e-07 | `forward_tiny_tied_llama3.txt` |
+
+Token-by-token decode from position 0 gives the same bits as the full run, for both variants (D13, first recorded 2026-12-15, `344e3a6`).
+
+## 4. Generation (greedy, 32 new tokens)
+
+Ours: `llm::generate_greedy`. Reference: HF `generate(do_sample=False, max_new_tokens=32)`, fp32 eager. Measured 2026-12-16 at `a6e3ae6`; first recorded in D17 in the same commit.
+
+| Model | Prompt | Tokens equal to HF | Smallest top-2 gap, ours / HF (step) | Largest difference between our gap and HF's at any step (printed to 4 decimals) | Stopped at EOS | Source |
+|---|---|---|---|---|---|---|
+| Llama 3.2 1B | short ("The capital of France is"), **the milestone** | **32/32** | 0.0185 / 0.0185 (12) | 0.0000 | no | `generate_Llama-3.2-1B_short.txt` |
+| Llama 3.2 1B | paragraph | 32/32 | 0.0090 / 0.0090 (16) | 0.0001 | no | `generate_Llama-3.2-1B_paragraph.txt` |
+| Llama 3.2 1B | unicode | 32/32 | 0.1315 / 0.1315 (0) | 0.0001 | no | `generate_Llama-3.2-1B_unicode.txt` |
+| TinyLlama | short | 32/32 | 0.0187 / 0.0186 (8) | 0.0001 | no | `generate_TinyLlama-1.1B-Chat-v1.0_short.txt` |
+
+Milestone token ids (ours = HF):
+`12366 13 1102 374 279 1455 95551 3363 304 9822 323 279 3224 753 6864 323 7928 3363 13 12366 374 279 1455 95551 16036 3158 304 279 7665 9323 323 279`
+
+Generated text, as decoded in each report. For the Llama cases, our C++ `StreamDecoder` output equals HF's `decode(skip_special_tokens=True, clean_up_tokenization_spaces=False)` exactly. TinyLlama has no C++ decoder (D16), so its text is HF's.
+- Llama, short: " Paris. It is the most populous city in France and the country’s capital and largest city. Paris is the most populous urban area in the European Union and the"
+- Llama, paragraph: " The printing press was a technological revolution, but it was also a cultural revolution. It was a revolution that changed the way people read, wrote, and thought.\n"
+- Llama, unicode: ". 1. 2. 3. 4. 5. 6. 7. 8. 9. 10. "
+- TinyLlama, short: "Paris.\n\n2. B. The capital of Germany is Berlin.\n\n3. C. The capital of the United States is Washington, D."
+
+The `llm_generate` CLI printed the same ids and text for the milestone prompt (D17, `a6e3ae6`).
+
+## 5. Tokenizer (Llama 3 only)
+
+Measured 2026-12-16 at `27dbefc` (D16).
+
+| Result | Value | Source |
+|---|---|---|
+| tokenizer.bin contents | 128,256 tokens, 256 of them special | D16 |
+| tokenizer.bin size | 1.2 MB | D16 |
+| Tokens whose bytes are complete UTF-8 and equal HF's `decode([id])` text exactly | 126,904 | D16 |
+| Tokens that are partial UTF-8 characters (HF shows U+FFFD) | 1,352 | D16 |
+| Test prompts that round-trip exactly, with and without special tokens, equal to HF's decode | 3/3 | D16 |
+| Random id sequences (biased towards partial tokens) where the stream output equals `decode()` | 200/200 | D16 |
+| C++ unit test: 4-token sequences over a hand-made vocabulary where streaming equals decode | all 14,641 | D16 |
+| C++ unit test: kinds of corrupt file rejected | 7 | D16 |
+
+## 6. Test counts
+
+| Result | Value | Source | Measured |
+|---|---|---|---|
+| Fast Python suite (`pytest -m "not slow"`) | 117 tests in 54 s | D16 | 2026-12-16, `27dbefc` |
+| Full Python suite (`pytest`) | 176 tests in 10.7 minutes | D16 | 2026-12-16, `27dbefc` |
+
+The test counts and timings for `a6e3ae6` are not recorded in DESIGN.md or in a report yet, so they are not listed here. These timings describe the test suite, not the engine's speed.
+
+## Not yet measured
+
+- **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
+- **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
+- **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
+- **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
+- **CUDA kernels:** none exist yet, so no GPU accuracy or speed results.
+- **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
+- **Sampling:** top-p is not implemented, so it is untested.
+- **C++ encoder:** not implemented; prompts are still encoded in Python.
+- **fp16 weights:** planned before benchmarking (D2); their accuracy effect is not measured.
+- **Model quality:** perplexity, and the effect of quantization and sparsity (Phase 5).
