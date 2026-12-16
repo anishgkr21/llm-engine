@@ -40,6 +40,16 @@ def converted_model(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
+def ops():
+    """The C ops bridge (build/libllm_ops), through tests/python/cops.py."""
+    import cops
+    path = cops.find_library()
+    if path is None:
+        pytest.skip("llm_ops is not built; run cmake --build build first")
+    return cops.Ops(path)
+
+
+@pytest.fixture(scope="session")
 def hf_reference(tmp_path_factory):
     """hf_reference(repo, prompt_name) -> helpers.Reference.
 

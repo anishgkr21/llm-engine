@@ -145,6 +145,17 @@ Approved 2026-12-14. The reference is `transformers` 5.27.1, running the model i
 - **Target:** the inv_freq test shows **0 ULP** difference from HF's `rotary_emb.inv_freq` buffer, for Llama 3.2 (scaled) and TinyLlama (unscaled). The test also asserts the band counts for Llama 3.2, with bands taken from the *original* (unscaled) wavelengths: 15 frequencies unchanged (i = 0–14), 3 smoothed (i = 15–17), 14 divided by 32 (i = 18–31). After smoothing, i = 16 and 17 have wavelengths above 8192, so the bands can't be read off the scaled frequencies. `test_inv_freq_bands_llama32` already checks this against HF's buffer.
 - **Known risk:** identical fp32 formulas give identical bits only if `powf`/`cosf`/`sinf` round the same way in both libraries. MinGW's libm and torch's vectorized math may differ by 1 ULP on some inputs. If the test shows a nonzero ULP difference, we stop and decide together. Options include computing `powf` in double and rounding, which matches whenever torch's result is correctly rounded. We do not loosen the target without recording why.
 - **Scaling is static:** the Llama 3 frequencies are rescaled once and apply at every position, including short prompts.
+- **What "repeat HF's arithmetic" required (commit 4, checked against torch 2.15 / transformers 5.27.1):**
+  - In torch, `scalar / tensor` is `tensor.reciprocal() * scalar` (`Tensor.__rdiv__`): two roundings. So `2π / inv_freq` and `old_ctx / wavelen` are written `(1/x) * c` in C++.
+  - `tensor / scalar` is a true division: writing `smooth / 3` as `smooth * (1/3)` gives 1 mismatch for Llama 3.2.
+  - Python-level scalars (`2 * math.pi`, `8192 / 1.0`, `4.0 - 1.0`) are computed in double and rounded to fp32 when they meet a tensor.
+  - On these inputs torch's fp32 `pow` is correctly rounded, and MinGW's `powf` agrees.
+  - The build uses ISO C++ (no GNU extensions), so GCC doesn't fuse `a*b + c` into an FMA.
+- **Rotation in fp32 (an extension of this decision):** `rope_apply` computes `x·cos + rotate_half(x)·sin` in fp32 in HF's order, not in double as D11 would suggest. It's a two-term sum, and mirroring HF makes it bit-identical to HF given the same cos/sin, which gives the test an exact check.
+- **Measured, commit 4:**
+  - `inv_freq`: **0 ULP** for Llama 3.2 1B, TinyLlama, and four synthetic configs (Llama 3.1-8B-like, Llama 3.2-3B-like, unscaled head_dim 128, and head_dim 96 with factor 16 / low 2 / high 8 / original 4096 / theta 1e6).
+  - cos/sin over positions 0–2047: max 1 ULP (5.96e-8), 3–6% of entries differ. The angles are identical; ours are cos/sin in double rounded once, torch uses vectorized fp32 cos/sin with up to 1 ULP error.
+  - Rotation on every layer's q and k from HF (Llama 3.2 T = 92, TinyLlama T = 101): bit-identical with HF's cos/sin (76/76). With our cos/sin, worst error/max|ref| = 1.2e-7.
 
 ### D13. Testing the forward pass
 - **Per-op tests (C bridge):** CPU ops live in `src/kernels/cpu_ops` behind a plain `extern "C"` interface, built as a shared library. Python calls them through `ctypes` on numpy arrays and compares each op with HF/torch: `LlamaRMSNorm`, `apply_rotary_pos_emb`, eager attention with `repeat_kv`, `F.silu`. No model file is needed. The CUDA kernels will expose the same interface and be tested against these CPU ops.

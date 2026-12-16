@@ -91,6 +91,98 @@ void silu_mul(const float* gate, const float* up, int64_t n, float* out) {
   }
 }
 
+// ---------------------------------------------------------------- RoPE
+//
+// Every float expression below mirrors one torch operation on fp32 tensors, in the
+// same order, with Python scalars rounded to fp32 the way torch does. This build
+// uses ISO C++ (-std=c++17, no GNU extensions), so GCC does not fuse a*b+c into an
+// FMA, and SSE floats round to fp32 after every operation, just like torch.
+
+void rope_inv_freq(int head_dim, float theta, int scaling_type, float factor, float low_freq_factor,
+                   float high_freq_factor, int orig_max_pos, float* inv_freq) {
+  require(head_dim > 0 && head_dim % 2 == 0, "rope_inv_freq: head_dim must be positive and even");
+  require(theta > 0.0f, "rope_inv_freq: theta must be positive");
+  require(scaling_type == kRopeNone || scaling_type == kRopeLlama3,
+          "rope_inv_freq: unknown scaling_type " + std::to_string(scaling_type));
+  require(inv_freq != nullptr, "rope_inv_freq: null pointer");
+  const int half = head_dim / 2;
+
+  // inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2).float() / dim))
+  for (int i = 0; i < half; ++i) {
+    const float exponent = static_cast<float>(2 * i) / static_cast<float>(head_dim);
+    inv_freq[i] = 1.0f / std::pow(theta, exponent);  // float overload: powf
+  }
+  if (scaling_type == kRopeNone) return;
+
+  require(factor > 0.0f && low_freq_factor > 0.0f && high_freq_factor > low_freq_factor &&
+              orig_max_pos > 0,
+          "rope_inv_freq: invalid llama3 scaling parameters");
+  // transformers.modeling_rope_utils._compute_llama3_parameters. Python-level scalars
+  // are computed in double, then torch rounds them to fp32 when they meet a tensor.
+  const double old_ctx = orig_max_pos;
+  const float low_freq_wavelen = static_cast<float>(old_ctx / low_freq_factor);
+  const float high_freq_wavelen = static_cast<float>(old_ctx / high_freq_factor);
+  const float two_pi = static_cast<float>(2.0 * 3.141592653589793);  // 2 * math.pi
+  const float old_ctx_f = static_cast<float>(old_ctx);
+  const float denom = static_cast<float>(static_cast<double>(high_freq_factor) - low_freq_factor);
+
+  for (int i = 0; i < half; ++i) {
+    const float inv = inv_freq[i];
+    // wavelen = 2 * math.pi / inv_freq. torch implements scalar / tensor as
+    // tensor.reciprocal() * scalar: two roundings, not one division.
+    const float wavelen = (1.0f / inv) * two_pi;
+    // inv_freq_llama = where(wavelen > low_freq_wavelen, inv_freq / factor, inv_freq)
+    const float llama = wavelen > low_freq_wavelen ? inv / factor : inv;
+    // smooth = (old_ctx / wavelen - low) / (high - low); tensor / scalar IS a division.
+    const float smooth = ((1.0f / wavelen) * old_ctx_f - low_freq_factor) / denom;
+    // smoothed = (1 - smooth) * inv_freq_llama / factor + smooth * inv_freq_llama
+    const float smoothed = (1.0f - smooth) * llama / factor + smooth * llama;
+    const bool medium = !(wavelen < high_freq_wavelen) && !(wavelen > low_freq_wavelen);
+    inv_freq[i] = medium ? smoothed : llama;
+  }
+}
+
+void rope_cos_sin(const float* inv_freq, int head_dim, int start_pos, int T, float* cos_out,
+                  float* sin_out) {
+  require(head_dim > 0 && head_dim % 2 == 0, "rope_cos_sin: head_dim must be positive and even");
+  require(start_pos >= 0 && T >= 0, "rope_cos_sin: need start_pos >= 0, T >= 0");
+  require(inv_freq && ((cos_out && sin_out) || T == 0), "rope_cos_sin: null pointer");
+  const int half = head_dim / 2;
+  for (int t = 0; t < T; ++t) {
+    const float pos = static_cast<float>(start_pos + t);  // exact below 2^24
+    float* c = cos_out + static_cast<size_t>(t) * head_dim;
+    float* s = sin_out + static_cast<size_t>(t) * head_dim;
+    for (int i = 0; i < half; ++i) {
+      // freqs = position_ids.float() * inv_freq: one fp32 multiply, as in HF.
+      const float angle = pos * inv_freq[i];
+      // cos/sin of that exact fp32 angle, computed in double and rounded once.
+      c[i] = c[i + half] = static_cast<float>(std::cos(static_cast<double>(angle)));
+      s[i] = s[i + half] = static_cast<float>(std::sin(static_cast<double>(angle)));
+    }
+  }
+}
+
+void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
+  require(head_dim > 0 && head_dim % 2 == 0, "rope_apply: head_dim must be positive and even");
+  require(T >= 0 && n_heads > 0, "rope_apply: need T >= 0, n_heads > 0");
+  require((x && cos && sin) || T == 0, "rope_apply: null pointer");
+  const int half = head_dim / 2;
+  for (int t = 0; t < T; ++t) {
+    const float* c = cos + static_cast<size_t>(t) * head_dim;
+    const float* s = sin + static_cast<size_t>(t) * head_dim;
+    for (int h = 0; h < n_heads; ++h) {
+      float* v = x + (static_cast<size_t>(t) * n_heads + h) * head_dim;
+      for (int i = 0; i < half; ++i) {
+        const float a = v[i], b = v[i + half];
+        // HF: q * cos + rotate_half(q) * sin, rotate_half(q) = cat(-q[half:], q[:half]).
+        // Each product rounds to fp32, then the sum rounds: same as torch.
+        v[i] = a * c[i] + (-b) * s[i];
+        v[i + half] = b * c[i + half] + a * s[i + half];
+      }
+    }
+  }
+}
+
 void set_num_threads(int n) {
   require(n > 0, "set_num_threads: need n > 0");
 #ifdef _OPENMP

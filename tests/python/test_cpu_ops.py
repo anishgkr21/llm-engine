@@ -20,14 +20,6 @@ ISOLATED_TOL = 1e-5  # DESIGN.md D13
 EPS = 1e-5
 
 
-@pytest.fixture(scope="module")
-def ops() -> cops.Ops:
-    path = cops.find_library()
-    if path is None:
-        pytest.skip("llm_ops is not built; run cmake --build build first")
-    return cops.Ops(path)
-
-
 def hf_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
     m = LlamaRMSNorm(w.size, eps=eps)
     with torch.no_grad():

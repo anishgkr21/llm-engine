@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 2
+#define LLM_ABI_VERSION 3
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -44,6 +44,17 @@ LLM_API int llm_matmul(const float* x, const float* W, int T, int in, int out, f
 
 /* out[i] = silu(gate[i]) * up[i], n elements; out may equal gate or up. */
 LLM_API int llm_silu_mul(const float* gate, const float* up, int64_t n, float* out);
+
+/* RoPE. scaling_type: 0 = none, 1 = llama3 (the factor/low/high/orig_max_pos
+ * arguments are ignored for 0). inv_freq: [head_dim/2]. cos, sin: [T, head_dim].
+ * x: [T, n_heads, head_dim], rotated in place. */
+LLM_API int llm_rope_inv_freq(int head_dim, float theta, int scaling_type, float factor,
+                              float low_freq_factor, float high_freq_factor, int orig_max_pos,
+                              float* inv_freq);
+LLM_API int llm_rope_cos_sin(const float* inv_freq, int head_dim, int start_pos, int T, float* cos,
+                             float* sin);
+LLM_API int llm_rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos,
+                           const float* sin);
 
 /* OpenMP threads used by parallel ops. max_threads is 1 without OpenMP. */
 LLM_API int llm_set_num_threads(int n);

@@ -59,6 +59,24 @@ int llm_silu_mul(const float* gate, const float* up, int64_t n, float* out) {
   return guarded([&] { llm::cpu::silu_mul(gate, up, n, out); });
 }
 
+int llm_rope_inv_freq(int head_dim, float theta, int scaling_type, float factor,
+                      float low_freq_factor, float high_freq_factor, int orig_max_pos,
+                      float* inv_freq) {
+  return guarded([&] {
+    llm::cpu::rope_inv_freq(head_dim, theta, scaling_type, factor, low_freq_factor,
+                            high_freq_factor, orig_max_pos, inv_freq);
+  });
+}
+
+int llm_rope_cos_sin(const float* inv_freq, int head_dim, int start_pos, int T, float* cos,
+                     float* sin) {
+  return guarded([&] { llm::cpu::rope_cos_sin(inv_freq, head_dim, start_pos, T, cos, sin); });
+}
+
+int llm_rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
+  return guarded([&] { llm::cpu::rope_apply(x, T, n_heads, head_dim, cos, sin); });
+}
+
 int llm_set_num_threads(int n) {
   return guarded([&] { llm::cpu::set_num_threads(n); });
 }

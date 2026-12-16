@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 2  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 3  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -45,9 +45,13 @@ class Ops:
         lib.llm_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
         lib.llm_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
         lib.llm_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
+        lib.llm_rope_inv_freq.argtypes = [_c_int, _c_float, _c_int, _c_float, _c_float, _c_float, _c_int, _F32]
+        lib.llm_rope_cos_sin.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
+        lib.llm_rope_apply.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
         lib.llm_set_num_threads.argtypes = [_c_int]
         lib.llm_get_max_threads.argtypes = []
         for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
+                  lib.llm_rope_inv_freq, lib.llm_rope_cos_sin, lib.llm_rope_apply,
                   lib.llm_set_num_threads, lib.llm_get_max_threads):
             f.restype = _c_int
         self.lib = lib
@@ -92,6 +96,38 @@ class Ops:
         assert gate.shape == up.shape
         out = np.empty_like(gate)
         self._check(self.lib.llm_silu_mul(gate, up, gate.size, out))
+        return out
+
+    def rope_inv_freq(self, head_dim: int, theta: float, scaling_type: int = 0, factor: float = 0.0,
+                      low_freq_factor: float = 0.0, high_freq_factor: float = 0.0,
+                      orig_max_pos: int = 0) -> np.ndarray:
+        out = np.empty(head_dim // 2, dtype=np.float32)
+        self._check(self.lib.llm_rope_inv_freq(head_dim, theta, scaling_type, factor, low_freq_factor,
+                                               high_freq_factor, orig_max_pos, out))
+        return out
+
+    def rope_inv_freq_for(self, cfg) -> np.ndarray:
+        """inv_freq from a llmbin.ModelConfig: exactly the values stored in model.bin."""
+        return self.rope_inv_freq(cfg.head_dim, cfg.rope_theta, cfg.rope_scaling_type, cfg.rope_factor,
+                                  cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos)
+
+    def rope_cos_sin(self, inv_freq: np.ndarray, start_pos: int, T: int) -> tuple[np.ndarray, np.ndarray]:
+        """-> cos, sin, each [T, head_dim]."""
+        inv_freq = np.ascontiguousarray(inv_freq, dtype=np.float32)
+        head_dim = 2 * inv_freq.size
+        cos = np.empty((T, head_dim), dtype=np.float32)
+        sin = np.empty((T, head_dim), dtype=np.float32)
+        self._check(self.lib.llm_rope_cos_sin(inv_freq, head_dim, start_pos, T, cos, sin))
+        return cos, sin
+
+    def rope_apply(self, x: np.ndarray, n_heads: int, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
+        """x [T, n_heads * head_dim] -> rotated copy (the C op works in place)."""
+        out = np.array(x, dtype=np.float32, order="C", copy=True)
+        cos = np.ascontiguousarray(cos, dtype=np.float32)
+        sin = np.ascontiguousarray(sin, dtype=np.float32)
+        T, head_dim = out.shape[0], cos.shape[1]
+        assert out.shape == (T, n_heads * head_dim) and cos.shape == sin.shape == (T, head_dim)
+        self._check(self.lib.llm_rope_apply(out, T, n_heads, head_dim, cos, sin))
         return out
 
     def set_num_threads(self, n: int) -> None:
