@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 4
+#define LLM_ABI_VERSION 5
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -75,6 +75,27 @@ LLM_API int llm_kv_cache_length(const llm_kv_cache* cache);
 LLM_API int64_t llm_kv_cache_bytes(const llm_kv_cache* cache);
 LLM_API int llm_kv_cache_read(const llm_kv_cache* cache, int layer, int start_pos, int n,
                               float* k_out, float* v_out);
+
+/* CPU reference model (llm::CpuModel over a loaded model.bin, DESIGN.md D10).
+ * forward: tokens [T] at positions start_pos..start_pos+T-1 (start_pos must equal
+ *   the cache length); logits [T, vocab] if all_positions else [1, vocab]; logits may
+ *   be NULL. trace, if not NULL, is called with every intermediate value (names as in
+ *   tests/python/hf_reference.py); data is [rows, cols] and valid only during the call.
+ * run_layer: one decoder layer in place on x [T, dim]; writes that layer's K/V but does
+ *   not advance the cache. run_head: final norm + lm_head, x [T, dim] -> logits [T, vocab].
+ *   Both exist for the isolated-mode tests. */
+typedef struct llm_model llm_model;
+typedef void (*llm_trace_fn)(void* user, const char* name, const float* data, int rows, int cols);
+LLM_API int llm_model_load(const char* path, int max_seq, llm_model** out);
+LLM_API void llm_model_destroy(llm_model* model);
+LLM_API int llm_model_forward(llm_model* model, const int32_t* tokens, int T, int start_pos,
+                              int all_positions, float* logits, llm_trace_fn trace, void* user);
+LLM_API int llm_model_run_layer(llm_model* model, int layer, float* x, int T, int start_pos,
+                                llm_trace_fn trace, void* user);
+LLM_API int llm_model_run_head(llm_model* model, const float* x, int T, float* logits,
+                               llm_trace_fn trace, void* user);
+LLM_API int llm_model_reset(llm_model* model);
+LLM_API int llm_model_cache_length(const llm_model* model); /* -1 for NULL */
 
 /* OpenMP threads used by parallel ops. max_threads is 1 without OpenMP. */
 LLM_API int llm_set_num_threads(int n);

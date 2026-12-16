@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 4  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 5  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -25,6 +25,12 @@ _c_int, _c_float = ctypes.c_int, ctypes.c_float
 
 class OpError(RuntimeError):
     """A C op returned an error code."""
+
+
+# void (*)(void* user, const char* name, const float* data, int rows, int cols)
+TRACE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_float),
+                            ctypes.c_int, ctypes.c_int)
+_NO_TRACE = TRACE_FN()  # NULL function pointer
 
 
 def find_library() -> Path | None:
@@ -57,12 +63,22 @@ class Ops:
         lib.llm_kv_cache_length.argtypes = [_h]
         lib.llm_kv_cache_bytes.argtypes, lib.llm_kv_cache_bytes.restype = [_h], ctypes.c_int64
         lib.llm_kv_cache_read.argtypes = [_h, _c_int, _c_int, _c_int, _F32, _F32]
+        _p = ctypes.c_void_p  # nullable array pointer (ndpointer rejects None)
+        lib.llm_model_load.argtypes = [ctypes.c_char_p, _c_int, ctypes.POINTER(_h)]
+        lib.llm_model_destroy.argtypes, lib.llm_model_destroy.restype = [_h], None
+        lib.llm_model_forward.argtypes = [_h, _I32, _c_int, _c_int, _c_int, _p, TRACE_FN, _p]
+        lib.llm_model_run_layer.argtypes = [_h, _c_int, _F32, _c_int, _c_int, TRACE_FN, _p]
+        lib.llm_model_run_head.argtypes = [_h, _F32, _c_int, _F32, TRACE_FN, _p]
+        lib.llm_model_reset.argtypes = [_h]
+        lib.llm_model_cache_length.argtypes = [_h]
         lib.llm_set_num_threads.argtypes = [_c_int]
         lib.llm_get_max_threads.argtypes = []
         for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
                   lib.llm_rope_inv_freq, lib.llm_rope_cos_sin, lib.llm_rope_apply, lib.llm_attention,
                   lib.llm_kv_cache_create, lib.llm_kv_cache_write, lib.llm_kv_cache_advance,
                   lib.llm_kv_cache_length, lib.llm_kv_cache_read,
+                  lib.llm_model_load, lib.llm_model_forward, lib.llm_model_run_layer,
+                  lib.llm_model_run_head, lib.llm_model_reset, lib.llm_model_cache_length,
                   lib.llm_set_num_threads, lib.llm_get_max_threads):
             f.restype = _c_int
         self.lib = lib
@@ -198,6 +214,76 @@ class KVCache:
     def close(self) -> None:
         if self.handle:
             self.ops.lib.llm_kv_cache_destroy(self.handle)
+            self.handle = ctypes.c_void_p()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+class Model:
+    """llm::CpuModel over a model.bin (the whole file is read into RAM: ~5 GB for the
+    1B models). Use as a context manager so the memory is released promptly.
+
+    Traced calls return (result, trace) where trace maps checkpoint name -> a copy of
+    the [rows, cols] array the C++ side reported."""
+
+    def __init__(self, ops: Ops, path, max_seq: int = 2048):
+        import llmbin  # tools/, on sys.path in the tests
+        self.ops, self.config = ops, llmbin.read(path).config
+        self.handle = ctypes.c_void_p()
+        ops._check(ops.lib.llm_model_load(os.fsencode(path), max_seq, ctypes.byref(self.handle)))
+
+    @staticmethod
+    def _tracer(enabled: bool):
+        trace: dict[str, np.ndarray] = {}
+        if not enabled:
+            return trace, _NO_TRACE
+
+        def cb(_user, name, data, rows, cols):
+            trace[name.decode()] = np.ctypeslib.as_array(data, shape=(rows, cols)).copy()
+        return trace, TRACE_FN(cb)
+
+    def forward(self, tokens, start_pos: int, all_positions: bool = False, logits: bool = True,
+                trace: bool = False):
+        toks = np.ascontiguousarray(tokens, dtype=np.int32)
+        rows = len(toks) if all_positions else 1
+        out = np.empty((rows, self.config.vocab_size), dtype=np.float32) if logits else None
+        tr, fn = self._tracer(trace)
+        self.ops._check(self.ops.lib.llm_model_forward(
+            self.handle, toks, len(toks), start_pos, int(all_positions),
+            out.ctypes.data if out is not None else None, fn, None))
+        return (out, tr) if trace else out
+
+    def run_layer(self, layer: int, x: np.ndarray, start_pos: int = 0, trace: bool = False):
+        x = np.array(x, dtype=np.float32, order="C", copy=True)
+        tr, fn = self._tracer(trace)
+        self.ops._check(self.ops.lib.llm_model_run_layer(self.handle, layer, x, x.shape[0], start_pos,
+                                                         fn, None))
+        return (x, tr) if trace else x
+
+    def run_head(self, x: np.ndarray, trace: bool = False):
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        out = np.empty((x.shape[0], self.config.vocab_size), dtype=np.float32)
+        tr, fn = self._tracer(trace)
+        self.ops._check(self.ops.lib.llm_model_run_head(self.handle, x, x.shape[0], out, fn, None))
+        return (out, tr) if trace else out
+
+    def reset(self) -> None:
+        self.ops._check(self.ops.lib.llm_model_reset(self.handle))
+
+    @property
+    def cache_length(self) -> int:
+        return self.ops.lib.llm_model_cache_length(self.handle)
+
+    def close(self) -> None:
+        if self.handle:
+            self.ops.lib.llm_model_destroy(self.handle)
             self.handle = ctypes.c_void_p()
 
     def __enter__(self):

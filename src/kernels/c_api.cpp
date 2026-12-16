@@ -6,10 +6,17 @@
 #include <string>
 
 #include "kernels/cpu_ops.h"
+#include "model/cpu_model.h"
+#include "model/weights.h"
 #include "runtime/kv_cache.h"
 
 struct llm_kv_cache {
   llm::KVCache cache;
+};
+
+struct llm_model {
+  llm::WeightFile file;  // owns the weights; model holds pointers into it
+  llm::CpuModel model;
 };
 
 namespace {
@@ -40,6 +47,18 @@ int guarded(F&& f) {
     set_error("unknown C++ exception");
     return 2;
   }
+}
+
+llm::TraceFn make_trace(llm_trace_fn fn, void* user) {
+  if (!fn) return nullptr;
+  return [fn, user](const char* name, const float* data, int rows, int cols) {
+    fn(user, name, data, rows, cols);
+  };
+}
+
+llm::CpuModel& model_of(llm_model* m) {
+  if (!m) throw std::invalid_argument("model: null handle");
+  return m->model;
 }
 
 }  // namespace
@@ -139,6 +158,44 @@ int llm_kv_cache_read(const llm_kv_cache* cache, int layer, int start_pos, int n
     std::memcpy(k_out, c.k(layer, start_pos), bytes);
     std::memcpy(v_out, c.v(layer, start_pos), bytes);
   });
+}
+
+int llm_model_load(const char* path, int max_seq, llm_model** out) {
+  return guarded([&] {
+    if (!out || !path) throw std::invalid_argument("model: null pointer");
+    *out = nullptr;
+    llm::WeightFile file = llm::WeightFile::load(path);
+    const llm::ModelWeights w = file.weights();  // pointers stay valid when file moves
+    *out = new llm_model{std::move(file), llm::CpuModel(w, max_seq)};
+  });
+}
+
+void llm_model_destroy(llm_model* model) { delete model; }
+
+int llm_model_forward(llm_model* model, const int32_t* tokens, int T, int start_pos,
+                      int all_positions, float* logits, llm_trace_fn trace, void* user) {
+  return guarded([&] {
+    model_of(model).forward(tokens, T, start_pos, logits, all_positions != 0,
+                            make_trace(trace, user));
+  });
+}
+
+int llm_model_run_layer(llm_model* model, int layer, float* x, int T, int start_pos,
+                        llm_trace_fn trace, void* user) {
+  return guarded([&] { model_of(model).run_layer(layer, x, T, start_pos, make_trace(trace, user)); });
+}
+
+int llm_model_run_head(llm_model* model, const float* x, int T, float* logits, llm_trace_fn trace,
+                       void* user) {
+  return guarded([&] { model_of(model).run_head(x, T, logits, make_trace(trace, user)); });
+}
+
+int llm_model_reset(llm_model* model) {
+  return guarded([&] { model_of(model).reset(); });
+}
+
+int llm_model_cache_length(const llm_model* model) {
+  return model ? model->model.cache().length() : -1;
 }
 
 int llm_set_num_threads(int n) {

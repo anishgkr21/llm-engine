@@ -133,6 +133,10 @@ Approved 2026-12-14. The reference is `transformers` 5.27.1, running the model i
 - **Choice:** `CpuModel::forward(tokens, T, start_pos, logits, all_positions, trace)` runs `T` tokens at positions `start_pos .. start_pos+T-1` and appends their K/V to the cache. Prefill is one call with T = prompt length. Decode is T = 1. Logits are computed only for the rows asked for: all 2048 rows would be 1 GB.
 - **Why:** One code path, so tests that cover prefill also cover most of decode. The prefill-vs-decode test (D13) covers the rest.
 - **Layer order (matches `LlamaDecoderLayer`):** `h = RMSNorm(x)·w_attn` → q `[T,32,64]`, k/v `[T,8,64]` → RoPE on q,k → append k,v to cache → GQA attention (query head h uses KV head h / (n_heads/n_kv_heads)), scale 1/sqrt(head_dim), causal, softmax with the max subtracted → `o_proj` → `x += o` → `h2 = RMSNorm(x)·w_ffn` → `silu(gate)·up` `[T,8192]` → `down` → `x += d`. Then the final RMSNorm and `logits = x · embedᵀ` (tied).
+- **Implementation (commit 6):** `llm::CpuModel` in `src/model/cpu_model.{h,cpp}`. It holds the `ModelWeights` pointers (the `WeightFile` must outlive it), the KV cache, `inv_freq` (computed once), and scratch buffers that grow to the largest T seen. `forward` checks `start_pos == cache length` and `start_pos + T ≤ max_seq` before touching anything. A failed call leaves the cache length unchanged; positions past the length may hold partial writes, but they are overwritten before they're ever read. Residual adds are plain fp32 adds, as in HF. The RoPE tables are computed once per call and shared by all layers.
+  - **Trace hook:** an optional callback receives every intermediate value under the dumper's checkpoint names (D13). Tracing only reads, so traced and untraced logits are bit-identical (unit-tested).
+  - **Isolated-mode entry points:** `run_layer(i, x, T, start_pos)` (one layer in place; writes its K/V but doesn't advance the cache) and `run_head(x, T)` (final norm + lm_head). Chained by hand, they give `forward`'s exact bits (unit-tested).
+  - **C bridge (ABI 5):** `llm_model_load/destroy/forward/run_layer/run_head/reset/cache_length`, with the trace as a C function pointer plus a user pointer.
 
 ### D11. CPU reference arithmetic: fp32 values, double accumulators, OpenMP over rows
 - **Choice:** Activations and weights are fp32. Sums inside the reference (dot products, RMSNorm mean of squares, softmax denominator, attention weighted sums) accumulate in double and round to fp32 once. Matmuls split output rows across threads with OpenMP. Each row is computed by one thread in a fixed order.
@@ -171,6 +175,17 @@ Approved 2026-12-14. The reference is `transformers` 5.27.1, running the model i
   - Every matmul in both real models, each fed HF's own captured input (q, k, v, o_proj, gate, up, down, logits): worst 8.2e-7 (Llama 3.2 1B, T = 92) and 5.5e-7 (TinyLlama, T = 101).
   - Matmul is within 1 ULP of the float64 result on well-conditioned outputs (|y| ≥ 1e-3 · Σ|x·W|). It is bit-identical for 1, 2, 3 and 8 threads.
   - SwiGLU: ≤ 1.2e-7 on real activations and 0 ULP from exact on random inputs. HF is ≤ 2 ULP for |gate| ≤ 20. At gate = −100, HF's fp32 `exp(100)` overflows and it returns 0 where the exact value is a subnormal 2.2e-42: "1572 ULP", but only 2e-42 in absolute terms. Harmless; recorded so the number isn't mistaken for a bug later.
+- **Measured, commit 6 (full forward pass, `tests/python/test_forward.py`):** reports are in `build/reports/forward_*.txt`. Prompts are D13's `short`, `paragraph` and `unicode`; T is the token count with BOS.
+  - *End-to-end, every checkpoint* (tolerance 1e-4). Worst error/max|ref| over all checkpoints of a run (294 for Llama, 402 for TinyLlama):
+    - Llama 3.2 1B: 2.5e-6 (paragraph T = 92, `layer15.down`), 2.0e-6 (short T = 6), 2.5e-6 (unicode T = 32).
+    - TinyLlama: 5.4e-6 (paragraph T = 101, `final_norm`), 1.5e-6 (short), 2.7e-6 (unicode T = 41).
+    - Logits: ≤ 1.0e-6 relative for every model and prompt. The worst absolute logit error is 2.9e-5 (Llama, paragraph; max |logit| 28).
+    - Relative error grows only slowly through the layers, and no op jumps. At each layer's output (paragraph): Llama 4.0e-7 at layer 0, 8.6e-7 at layer 15; TinyLlama 2.3e-7 at layer 0, 1.3e-6 at layer 21.
+  - *Top-1 agreement:* our argmax equals HF's at every position of every prompt (92 + 6 + 32 for Llama, 101 + 6 + 41 for TinyLlama). The smallest HF top-2 gap among them is 3.8e-3 (TinyLlama, unicode), over 100× our largest absolute logit error (2.9e-5).
+  - *Isolated* (tolerance 1e-5): worst 1.7e-6 (Llama, `layer04.attn_out`) and 1.3e-6 (TinyLlama, `layer21.out`). The head, from HF's last hidden state: logits 2.7e-7 and 2.6e-7.
+  - *Prefill then decode* (paragraph; prefix T − 4, then 4 single-token steps): every step's logits are **bit-identical** to the same row of the full-prompt run, and within 5.8e-7 of HF. This holds because every op computes each output row (or (row, head) pair) the same way whatever T and start_pos are.
+  - *Tiny synthetic checkpoints* (2 layers, no download, run everywhere): untied/unscaled and tied/Llama 3-scaled both pass every checkpoint (worst 1.1e-6), and token-by-token decode from position 0 is bit-identical to the full run.
+  - Memory: the test loads the 4.94 GB model into the pytest process, only after the HF reference subprocesses for that model have finished, and one model at a time (a module-scoped fixture).
 - **Tolerances:** we start at error/max|ref| ≤ 1e-5 in isolated mode and ≤ 1e-4 end-to-end. We report absolute and relative error because Llama's residual stream has a few very large values. Measured errors are recorded here. Loosening a tolerance requires writing down why first.
 
 ### D14. KV cache (CPU)
