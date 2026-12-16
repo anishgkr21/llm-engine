@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 1  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 2  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -43,7 +43,12 @@ class Ops:
         lib.llm_last_error.argtypes, lib.llm_last_error.restype = [], ctypes.c_char_p
         lib.llm_embed.argtypes = [_F32, _c_int, _c_int, _I32, _c_int, _F32]
         lib.llm_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
-        for f in (lib.llm_embed, lib.llm_rmsnorm):
+        lib.llm_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
+        lib.llm_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
+        lib.llm_set_num_threads.argtypes = [_c_int]
+        lib.llm_get_max_threads.argtypes = []
+        for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
+                  lib.llm_set_num_threads, lib.llm_get_max_threads):
             f.restype = _c_int
         self.lib = lib
         if lib.llm_abi_version() != ABI_VERSION:
@@ -70,3 +75,27 @@ class Ops:
         out = np.empty_like(x)
         self._check(self.lib.llm_rmsnorm(x, w, x.shape[0], x.shape[1], eps, out))
         return out
+
+    def matmul(self, x: np.ndarray, W: np.ndarray) -> np.ndarray:
+        """x [T, in], W [out, in] -> x @ W.T, shape [T, out]."""
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        W = np.ascontiguousarray(W, dtype=np.float32)
+        assert x.ndim == 2 and W.ndim == 2 and W.shape[1] == x.shape[1], (x.shape, W.shape)
+        y = np.empty((x.shape[0], W.shape[0]), dtype=np.float32)
+        self._check(self.lib.llm_matmul(x, W, x.shape[0], x.shape[1], W.shape[0], y))
+        return y
+
+    def silu_mul(self, gate: np.ndarray, up: np.ndarray) -> np.ndarray:
+        """silu(gate) * up, elementwise, any shape."""
+        gate = np.ascontiguousarray(gate, dtype=np.float32)
+        up = np.ascontiguousarray(up, dtype=np.float32)
+        assert gate.shape == up.shape
+        out = np.empty_like(gate)
+        self._check(self.lib.llm_silu_mul(gate, up, gate.size, out))
+        return out
+
+    def set_num_threads(self, n: int) -> None:
+        self._check(self.lib.llm_set_num_threads(n))
+
+    def max_threads(self) -> int:
+        return self.lib.llm_get_max_threads()

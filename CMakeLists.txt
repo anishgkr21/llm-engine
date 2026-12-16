@@ -25,6 +25,22 @@ add_library(llm_core
 target_include_directories(llm_core PUBLIC src)
 set_target_properties(llm_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# OpenMP splits matmul output rows across threads (DESIGN.md D11). Without it the
+# build is single-threaded and produces bit-identical results.
+find_package(OpenMP)
+if(OpenMP_CXX_FOUND AND MINGW)
+  # OpenMP::OpenMP_CXX names the import library libgomp.dll.a by full path, which
+  # -static cannot override, so llm_ops would need libgomp-1.dll at runtime. Passing
+  # -fopenmp to the driver lets it pick libgomp.a for -static links (llm_ops) and
+  # the DLL for ordinary executables.
+  target_compile_options(llm_core PUBLIC ${OpenMP_CXX_FLAGS})
+  target_link_options(llm_core PUBLIC ${OpenMP_CXX_FLAGS})
+elseif(OpenMP_CXX_FOUND)
+  target_link_libraries(llm_core PUBLIC OpenMP::OpenMP_CXX)
+else()
+  message(WARNING "OpenMP not found: CPU ops will run single-threaded")
+endif()
+
 # C interface to the ops, loaded by the Python tests through ctypes (DESIGN.md D13).
 add_library(llm_ops SHARED src/kernels/c_api.cpp)
 target_link_libraries(llm_ops PRIVATE llm_core)

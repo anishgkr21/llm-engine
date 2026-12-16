@@ -135,6 +135,129 @@ def test_rmsnorm_and_embed_on_real_activations(ops, hf_reference, repo):
     assert not failures, failures[:5]
 
 
+# ---------------------------------------------------------------- matmul and SwiGLU, random inputs
+
+# (T, in, out): Llama 3.2 shapes (q/o, k/v, gate/up, down), a decode step, odd sizes.
+MATMUL_SHAPES = [(7, 2048, 2048), (7, 2048, 512), (5, 2048, 8192), (5, 8192, 2048),
+                 (1, 2048, 2048), (3, 5, 7), (1, 1, 1), (0, 4, 3)]
+
+
+def test_matmul_matches_f_linear_random(ops):
+    rng = np.random.default_rng(2)
+    rows, failures = [], []
+    for T, n_in, n_out in MATMUL_SHAPES:
+        x = rng.standard_normal((T, n_in)).astype(np.float32)
+        W = (rng.standard_normal((n_out, n_in)) / np.sqrt(n_in)).astype(np.float32)
+        ours = ops.matmul(x, W)
+        ref = torch.nn.functional.linear(torch.from_numpy(x), torch.from_numpy(W)).numpy()
+        assert ours.shape == ref.shape == (T, n_out)
+        if T == 0:
+            continue
+        err, scale, rel = max_errors(ours, ref)
+        ok = rel <= ISOLATED_TOL
+        rows.append(f"{f'[{T}, {n_in}] x [{n_out}, {n_in}]^T':28} {err:11.3e} {scale:11.3e} {rel:11.3e}  "
+                    f"{'ok' if ok else 'FAIL'}")
+        if not ok:
+            failures.append((T, n_in, n_out, rel))
+    write_report("matmul_random_vs_f_linear",
+                 f"{'case':28} {'max_abs_err':>11} {'max_abs_ref':>11} {'err/ref':>11}", rows)
+    assert not failures, failures
+
+
+def test_matmul_within_one_ulp_of_exact_when_well_conditioned(ops):
+    """Double accumulation (D11): ours rounds the float64 result once. Where heavy cancellation
+    makes the output tiny compared with its terms, even float64 rounding order matters, so
+    the 1-ULP claim is checked on outputs with |y| >= 1e-3 * sum_k |x_k * W_rk|."""
+    rng = np.random.default_rng(3)
+    for T, n_in, n_out in [(4, 2048, 512), (3, 8192, 256), (2, 7, 9)]:
+        x = rng.standard_normal((T, n_in)).astype(np.float32)
+        W = rng.standard_normal((n_out, n_in)).astype(np.float32)
+        exact64 = x.astype(np.float64) @ W.astype(np.float64).T
+        magnitude = np.abs(x).astype(np.float64) @ np.abs(W).astype(np.float64).T
+        well = np.abs(exact64) >= 1e-3 * magnitude
+        assert well.mean() > 0.9
+        ulp = ulp_diff(ops.matmul(x, W), exact64.astype(np.float32))
+        assert int(ulp[well].max()) <= 1, (T, n_in, n_out, int(ulp[well].max()))
+
+
+def test_matmul_bit_identical_for_any_thread_count(ops):
+    rng = np.random.default_rng(4)
+    x = rng.standard_normal((7, 2048)).astype(np.float32)
+    W = rng.standard_normal((1000, 2048)).astype(np.float32)  # 1000 rows: uneven split
+    default = ops.max_threads()
+    try:
+        results = {}
+        for n in sorted({1, 2, 3, default}):
+            ops.set_num_threads(n)
+            assert ops.max_threads() == n
+            results[n] = ops.matmul(x, W)
+    finally:
+        ops.set_num_threads(default)
+    first = results[1].view(np.uint32)
+    for n, y in results.items():
+        assert np.array_equal(y.view(np.uint32), first), f"{n} threads differ from 1 thread"
+
+
+def test_openmp_is_enabled(ops):
+    # Not required for correctness (D11), but this dev machine's build should use it.
+    assert ops.max_threads() > 1
+
+
+def test_silu_mul_matches_hf_random(ops):
+    rng = np.random.default_rng(5)
+    gate = np.concatenate([rng.standard_normal(20000) * 4,
+                           [0.0, -0.0, 1e-30, -1e-30, 20.0, -20.0, 88.0, -88.0, 100.0, -100.0, -1000.0]])
+    gate = gate.astype(np.float32)
+    up = rng.standard_normal(gate.size).astype(np.float32)
+    ours = ops.silu_mul(gate, up)
+    ref = (torch.nn.functional.silu(torch.from_numpy(gate)) * torch.from_numpy(up)).numpy()
+    assert not np.isnan(ours).any()
+    err, scale, rel = max_errors(ours, ref)
+    with np.errstate(over="ignore"):  # exp(1000) -> inf on purpose: g / inf = -0 is the right limit
+        exact = (gate.astype(np.float64) / (1 + np.exp(-gate.astype(np.float64))) * up).astype(np.float32)
+    write_report("silu_mul_random_vs_hf", f"{'max_abs_err':>11} {'max_abs_ref':>11} {'err/ref':>11} "
+                 f"{'ours_ulp_vs_exact':>18} {'hf_ulp_vs_exact':>16}",
+                 [f"{err:11.3e} {scale:11.3e} {rel:11.3e} {int(ulp_diff(ours, exact).max()):18d} "
+                  f"{int(ulp_diff(ref, exact).max()):16d}"])
+    assert rel <= ISOLATED_TOL
+    assert int(ulp_diff(ours, exact).max()) <= 1
+
+
+@pytest.mark.parametrize("repo", REAL, ids=[r.split("/")[1] for r in REAL])
+def test_matmul_and_swiglu_on_real_activations(ops, hf_reference, repo):
+    """Every matmul and SwiGLU in the model, each fed HF's own captured input, so each
+    checkpoint's error comes from that op alone (isolated mode, D13)."""
+    ref = hf_reference(repo, "paragraph")
+    rows, failures = [], []
+
+    def check(out_name: str, ours: np.ndarray):
+        err, scale, rel = max_errors(ours, ref[out_name])
+        ok = rel <= ISOLATED_TOL
+        rows.append(f"{out_name:18} {err:11.3e} {scale:11.3e} {rel:11.3e}  {'ok' if ok else 'FAIL'}")
+        if not ok:
+            failures.append((out_name, rel))
+
+    for i in range(ref.n_layers):
+        p, L = f"model.layers.{i}.", f"layer{i:02d}."
+        W = lambda name: hf_tensor(repo, p + name).numpy()
+        h = ref[L + "attn_norm"]
+        check(L + "q", ops.matmul(h, W("self_attn.q_proj.weight")))
+        check(L + "k", ops.matmul(h, W("self_attn.k_proj.weight")))
+        check(L + "v", ops.matmul(h, W("self_attn.v_proj.weight")))
+        check(L + "o_proj", ops.matmul(ref[L + "attn_out"], W("self_attn.o_proj.weight")))
+        h2 = ref[L + "ffn_norm"]
+        check(L + "gate", ops.matmul(h2, W("mlp.gate_proj.weight")))
+        check(L + "up", ops.matmul(h2, W("mlp.up_proj.weight")))
+        check(L + "mlp_act", ops.silu_mul(ref[L + "gate"], ref[L + "up"]))
+        check(L + "down", ops.matmul(ref[L + "mlp_act"], W("mlp.down_proj.weight")))
+    lm_head = "lm_head.weight" if "TinyLlama" in repo else "model.embed_tokens.weight"  # Llama 3.2: tied
+    check("logits", ops.matmul(ref["final_norm"], hf_tensor(repo, lm_head).numpy()))
+
+    write_report(f"matmul_swiglu_real_{repo.split('/')[1]}_paragraph_T{len(ref.token_ids)}",
+                 f"{'checkpoint':18} {'max_abs_err':>11} {'max_abs_ref':>11} {'err/ref':>11}", rows)
+    assert not failures, failures[:5]
+
+
 # ---------------------------------------------------------------- errors cross the C boundary safely
 
 def test_embed_bad_token_reports_message(ops):
@@ -152,19 +275,34 @@ def test_bad_shape_returns_error_code_not_crash(ops):
     assert ops.lib.llm_last_error().decode() == "rmsnorm: need dim > 0, T >= 0"
 
 
-def test_process_exits_cleanly_after_an_error(ops):
+EXIT_SCENARIOS = {
+    # A stored error message (thread_local state in the DLL).
+    "after_error": "assert lib.llm_rmsnorm(p, p, -1, 4, ctypes.c_float(1e-5), p) == 1\n",
+    # OpenMP worker threads, statically linked into the DLL, still alive at exit.
+    "after_parallel_matmul": (
+        "W = np.ones((4096, 64), dtype=np.float32); y = np.zeros((2, 4096), dtype=np.float32)\n"
+        "xx = np.ones((2, 64), dtype=np.float32)\n"
+        "f = lambda a: a.ctypes.data_as(ctypes.c_void_p)\n"
+        "assert lib.llm_matmul(f(xx), f(W), 2, 64, 4096, f(y)) == 0 and y[1, 4095] == 64\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", list(EXIT_SCENARIOS))
+def test_process_exits_cleanly(ops, scenario):
     """Regression: a thread_local std::string in the DLL crashed the host process at exit
     (0xC0000005) once an error message had been stored. Every test still passed; only the
-    exit code showed it. Run the scenario in a child process and require a clean exit."""
+    exit code showed it. Run each scenario in a child process and require a clean, prompt exit."""
     import subprocess
     import sys
     code = (
         "import ctypes, sys, numpy as np\n"
         "lib = ctypes.CDLL(sys.argv[1])\n"
         "x = np.zeros(4, dtype=np.float32); p = x.ctypes.data_as(ctypes.c_void_p)\n"
-        "assert lib.llm_rmsnorm(p, p, -1, 4, ctypes.c_float(1e-5), p) == 1\n"
+        + EXIT_SCENARIOS[scenario]
     )
-    r = subprocess.run([sys.executable, "-c", code, str(ops.path)], capture_output=True, text=True)
+    r = subprocess.run([sys.executable, "-c", code, str(ops.path)], capture_output=True, text=True,
+                       timeout=60)
     assert r.returncode == 0, (r.returncode, r.stderr)
 
 

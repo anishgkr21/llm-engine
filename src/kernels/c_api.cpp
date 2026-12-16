@@ -51,4 +51,18 @@ int llm_rmsnorm(const float* x, const float* w, int T, int dim, float eps, float
   return guarded([&] { llm::cpu::rmsnorm(x, w, T, dim, eps, out); });
 }
 
+int llm_matmul(const float* x, const float* W, int T, int in, int out, float* y) {
+  return guarded([&] { llm::cpu::matmul(x, W, T, in, out, y); });
+}
+
+int llm_silu_mul(const float* gate, const float* up, int64_t n, float* out) {
+  return guarded([&] { llm::cpu::silu_mul(gate, up, n, out); });
+}
+
+int llm_set_num_threads(int n) {
+  return guarded([&] { llm::cpu::set_num_threads(n); });
+}
+
+int llm_get_max_threads(void) { return llm::cpu::max_threads(); }
+
 }  // extern "C"
