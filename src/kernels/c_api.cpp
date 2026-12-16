@@ -2,8 +2,15 @@
 
 #include <cstring>
 #include <exception>
+#include <stdexcept>
+#include <string>
 
 #include "kernels/cpu_ops.h"
+#include "runtime/kv_cache.h"
+
+struct llm_kv_cache {
+  llm::KVCache cache;
+};
 
 namespace {
 
@@ -75,6 +82,63 @@ int llm_rope_cos_sin(const float* inv_freq, int head_dim, int start_pos, int T, 
 
 int llm_rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
   return guarded([&] { llm::cpu::rope_apply(x, T, n_heads, head_dim, cos, sin); });
+}
+
+int llm_attention(const float* q, const float* k, const float* v, int T, int start_pos,
+                  int n_heads, int n_kv_heads, int head_dim, float* out) {
+  return guarded([&] {
+    llm::cpu::attention(q, k, v, T, start_pos, n_heads, n_kv_heads, head_dim, out);
+  });
+}
+
+int llm_kv_cache_create(int n_layers, int max_seq, int n_kv_heads, int head_dim,
+                        llm_kv_cache** out) {
+  return guarded([&] {
+    if (!out) throw std::invalid_argument("kv_cache: null output pointer");
+    *out = nullptr;
+    *out = new llm_kv_cache{llm::KVCache(n_layers, max_seq, n_kv_heads, head_dim)};
+  });
+}
+
+void llm_kv_cache_destroy(llm_kv_cache* cache) { delete cache; }
+
+int llm_kv_cache_write(llm_kv_cache* cache, int layer, int start_pos, int T, const float* k,
+                       const float* v) {
+  return guarded([&] {
+    if (!cache) throw std::invalid_argument("kv_cache: null handle");
+    cache->cache.write(layer, start_pos, T, k, v);
+  });
+}
+
+int llm_kv_cache_advance(llm_kv_cache* cache, int T) {
+  return guarded([&] {
+    if (!cache) throw std::invalid_argument("kv_cache: null handle");
+    cache->cache.advance(T);
+  });
+}
+
+int llm_kv_cache_length(const llm_kv_cache* cache) { return cache ? cache->cache.length() : -1; }
+
+int64_t llm_kv_cache_bytes(const llm_kv_cache* cache) {
+  return cache ? static_cast<int64_t>(cache->cache.bytes()) : -1;
+}
+
+int llm_kv_cache_read(const llm_kv_cache* cache, int layer, int start_pos, int n, float* k_out,
+                      float* v_out) {
+  return guarded([&] {
+    if (!cache) throw std::invalid_argument("kv_cache: null handle");
+    const llm::KVCache& c = cache->cache;
+    if (start_pos < 0 || n < 0 || start_pos + n > c.length()) {
+      throw std::invalid_argument("kv_cache: read of positions " + std::to_string(start_pos) +
+                                  ".." + std::to_string(start_pos + n - 1) + " past length " +
+                                  std::to_string(c.length()));
+    }
+    if (n == 0) return;
+    if (!k_out || !v_out) throw std::invalid_argument("kv_cache: null pointer");
+    const size_t bytes = static_cast<size_t>(n) * c.kv_dim() * sizeof(float);
+    std::memcpy(k_out, c.k(layer, start_pos), bytes);
+    std::memcpy(v_out, c.v(layer, start_pos), bytes);
+  });
 }
 
 int llm_set_num_threads(int n) {

@@ -277,6 +277,17 @@ EXIT_SCENARIOS = {
         "f = lambda a: a.ctypes.data_as(ctypes.c_void_p)\n"
         "assert lib.llm_matmul(f(xx), f(W), 2, 64, 4096, f(y)) == 0 and y[1, 4095] == 64\n"
     ),
+    # attention's own parallel region (per-thread scratch, collapse(2)).
+    "after_parallel_attention": (
+        "q = np.ones((64, 32 * 64), dtype=np.float32); kv = np.ones((64, 8 * 64), dtype=np.float32)\n"
+        "o = np.zeros_like(q); f = lambda a: a.ctypes.data_as(ctypes.c_void_p)\n"
+        "assert lib.llm_attention(f(q), f(kv), f(kv), 64, 0, 32, 8, 64, f(o)) == 0 and o[63, -1] == 1\n"
+    ),
+    # A KV cache handle the caller never destroyed.
+    "kv_cache_leaked": (
+        "h = ctypes.c_void_p()\n"
+        "assert lib.llm_kv_cache_create(2, 16, 2, 8, ctypes.byref(h)) == 0 and h.value\n"
+    ),
 }
 
 

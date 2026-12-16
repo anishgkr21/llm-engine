@@ -21,6 +21,7 @@ endif()
 add_library(llm_core
   src/model/weights.cpp
   src/kernels/cpu_ops.cpp
+  src/runtime/kv_cache.cpp
 )
 target_include_directories(llm_core PUBLIC src)
 set_target_properties(llm_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -59,6 +60,7 @@ add_executable(run_tests
   tests/test_platform.cpp
   tests/test_weights.cpp
   tests/test_cpu_ops.cpp
+  tests/test_kv_cache.cpp
 )
 target_include_directories(run_tests PRIVATE tests)
 target_link_libraries(run_tests PRIVATE llm_core)

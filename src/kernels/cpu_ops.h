@@ -54,6 +54,21 @@ void rope_cos_sin(const float* inv_freq, int head_dim, int start_pos, int T, flo
 // i + head_dim/2 form a pair. cos/sin: [T, head_dim] from rope_cos_sin.
 void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin);
 
+// ---- Attention (DESIGN.md D10, D11, D14)
+
+// Causal grouped-query attention, as HF's eager attention with repeat_kv:
+//   q:    [T, n_heads, head_dim], queries for positions start_pos .. start_pos+T-1
+//   k, v: [>= start_pos+T, n_kv_heads, head_dim], row i = position i (one layer of
+//         the KV cache, already holding this call's keys/values)
+//   out:  [T, n_heads, head_dim]  (may be the same buffer as q)
+// Query head h uses KV head h / (n_heads / n_kv_heads). Query t sees keys
+// 0 .. start_pos+t only; rows after that are never read. Scores are scaled by
+// 1/sqrt(head_dim); softmax subtracts the row max. All sums are in double, each
+// output rounds to fp32 once. (t, h) pairs are split across OpenMP threads; each
+// output is computed by one thread, so results are identical for any thread count.
+void attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
+               int n_kv_heads, int head_dim, float* out);
+
 // OpenMP thread control (no-ops returning 1 when built without OpenMP).
 void set_num_threads(int n);
 int max_threads();

@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 3
+#define LLM_ABI_VERSION 4
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -55,6 +55,26 @@ LLM_API int llm_rope_cos_sin(const float* inv_freq, int head_dim, int start_pos,
                              float* sin);
 LLM_API int llm_rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos,
                            const float* sin);
+
+/* Causal grouped-query attention. q, out: [T, n_heads, head_dim] (out may equal q);
+ * k, v: [>= start_pos+T, n_kv_heads, head_dim], row i = position i. */
+LLM_API int llm_attention(const float* q, const float* k, const float* v, int T, int start_pos,
+                          int n_heads, int n_kv_heads, int head_dim, float* out);
+
+/* KV cache (opaque handle around llm::KVCache). k/v rows: [T, n_kv_heads*head_dim].
+ * write requires start_pos == length; advance(T) after every layer has written.
+ * read copies positions start_pos..start_pos+n-1 of one layer (must be < length). */
+typedef struct llm_kv_cache llm_kv_cache;
+LLM_API int llm_kv_cache_create(int n_layers, int max_seq, int n_kv_heads, int head_dim,
+                                llm_kv_cache** out);
+LLM_API void llm_kv_cache_destroy(llm_kv_cache* cache);
+LLM_API int llm_kv_cache_write(llm_kv_cache* cache, int layer, int start_pos, int T, const float* k,
+                               const float* v);
+LLM_API int llm_kv_cache_advance(llm_kv_cache* cache, int T);
+LLM_API int llm_kv_cache_length(const llm_kv_cache* cache);
+LLM_API int64_t llm_kv_cache_bytes(const llm_kv_cache* cache);
+LLM_API int llm_kv_cache_read(const llm_kv_cache* cache, int layer, int start_pos, int n,
+                              float* k_out, float* v_out);
 
 /* OpenMP threads used by parallel ops. max_threads is 1 without OpenMP. */
 LLM_API int llm_set_num_threads(int n);

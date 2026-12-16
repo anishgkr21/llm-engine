@@ -3,8 +3,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -178,6 +180,83 @@ void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, co
         // Each product rounds to fp32, then the sum rounds: same as torch.
         v[i] = a * c[i] + (-b) * s[i];
         v[i + half] = b * c[i + half] + a * s[i + half];
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------- attention
+
+namespace {
+
+int thread_id() {
+#ifdef _OPENMP
+  return omp_get_thread_num();
+#else
+  return 0;
+#endif
+}
+
+}  // namespace
+
+void attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
+               int n_kv_heads, int head_dim, float* out) {
+  require(T >= 0 && start_pos >= 0, "attention: need T >= 0, start_pos >= 0");
+  require(n_heads > 0 && n_kv_heads > 0 && head_dim > 0, "attention: dimensions must be positive");
+  require(n_heads % n_kv_heads == 0, "attention: n_heads=" + std::to_string(n_heads) +
+                                         " is not a multiple of n_kv_heads=" +
+                                         std::to_string(n_kv_heads));
+  if (T == 0) return;
+  require(q && k && v && out, "attention: null pointer");
+
+  const int group = n_heads / n_kv_heads;  // query heads per KV head
+  const int n_ctx = start_pos + T;         // largest number of keys any query sees
+  const size_t q_row = static_cast<size_t>(n_heads) * head_dim;
+  const size_t kv_row = static_cast<size_t>(n_kv_heads) * head_dim;
+  const double scale = 1.0 / std::sqrt(static_cast<double>(head_dim));
+
+  // Per-thread scratch, allocated here so nothing inside the parallel region can
+  // throw (an exception escaping an OpenMP region terminates the program).
+  const int n_threads = max_threads();
+  const size_t per_thread = static_cast<size_t>(n_ctx) + head_dim;
+  std::vector<double> scratch(per_thread * n_threads);
+
+#pragma omp parallel num_threads(n_threads)
+  {
+    double* scores = scratch.data() + per_thread * thread_id();
+    double* acc = scores + n_ctx;
+#pragma omp for collapse(2) schedule(static)
+    for (int t = 0; t < T; ++t) {
+      for (int h = 0; h < n_heads; ++h) {
+        const float* qv = q + t * q_row + static_cast<size_t>(h) * head_dim;
+        const size_t g_off = static_cast<size_t>(h / group) * head_dim;  // this head's KV head
+        const int n_keys = start_pos + t + 1;                            // causal: keys 0..pos
+
+        // Scores q.k_j / sqrt(head_dim) and their max.
+        double max_score = -std::numeric_limits<double>::infinity();
+        for (int j = 0; j < n_keys; ++j) {
+          const float* kj = k + j * kv_row + g_off;
+          double dot = 0.0;
+          for (int d = 0; d < head_dim; ++d) dot += static_cast<double>(qv[d]) * kj[d];
+          scores[j] = dot * scale;
+          if (scores[j] > max_score) max_score = scores[j];
+        }
+        // Softmax weights. Subtracting the max keeps exp() <= 1, so it cannot overflow.
+        double sum = 0.0;
+        for (int j = 0; j < n_keys; ++j) {
+          scores[j] = std::exp(scores[j] - max_score);
+          sum += scores[j];
+        }
+        // Weighted sum of values, normalized once at the end.
+        for (int d = 0; d < head_dim; ++d) acc[d] = 0.0;
+        for (int j = 0; j < n_keys; ++j) {
+          const float* vj = v + j * kv_row + g_off;
+          const double p = scores[j];
+          for (int d = 0; d < head_dim; ++d) acc[d] += p * vj[d];
+        }
+        // q is fully read above, so writing out here is safe even when out == q.
+        float* o = out + t * q_row + static_cast<size_t>(h) * head_dim;
+        for (int d = 0; d < head_dim; ++d) o[d] = static_cast<float>(acc[d] / sum);
       }
     }
   }

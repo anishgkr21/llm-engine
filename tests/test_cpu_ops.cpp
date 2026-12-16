@@ -178,6 +178,47 @@ TEST(rope_rejects_bad_arguments) {
   CHECK(throws_invalid_argument([&] { llm::cpu::rope_cos_sin(inv, 8, -1, 1, buf, buf); }));
 }
 
+TEST(attention_single_key_returns_its_value) {
+  // One position: softmax over one score is 1, so the output is exactly v[0].
+  const float q[2] = {0.3f, -2.0f}, k[2] = {5.0f, 1.0f}, v[2] = {0.25f, -4.0f};
+  float out[2];
+  llm::cpu::attention(q, k, v, 1, 0, 1, 1, 2, out);
+  CHECK(out[0] == 0.25f && out[1] == -4.0f);
+}
+
+TEST(attention_equal_scores_average_values) {
+  // q orthogonal to both keys: equal scores, weights 1/2 each.
+  const float q[2] = {0.0f, 0.0f};
+  const float k[4] = {1.0f, 2.0f, -3.0f, 0.5f}, v[4] = {1.0f, 10.0f, 3.0f, 20.0f};
+  float out[2];
+  llm::cpu::attention(q, k, v, 1, 1, 1, 1, 2, out);  // query at position 1 sees keys 0 and 1
+  CHECK(near(out[0], 2.0f) && near(out[1], 15.0f));
+}
+
+TEST(attention_is_causal) {
+  // T=2 from position 0: token 0 sees only key 0, token 1 sees keys 0 and 1.
+  const float q[4] = {1.0f, 0.0f, 1.0f, 0.0f};
+  const float k[4] = {1.0f, 0.0f, 1.0f, 0.0f};  // equal scores for token 1
+  const float v[4] = {2.0f, 0.0f, 4.0f, 8.0f};
+  float out[4];
+  llm::cpu::attention(q, k, v, 2, 0, 1, 1, 2, out);
+  CHECK(out[0] == 2.0f && out[1] == 0.0f);         // token 0: only v[0]
+  CHECK(near(out[2], 3.0f) && near(out[3], 4.0f));  // token 1: average of v[0], v[1]
+}
+
+TEST(attention_gqa_head_mapping) {
+  // 4 query heads, 2 KV heads (group of 2), head_dim 1, one position: out[h] = v[h / 2].
+  const float q[4] = {1, 1, 1, 1}, k[2] = {1, 1}, v[2] = {10.0f, 20.0f};
+  float out[4];
+  llm::cpu::attention(q, k, v, 1, 0, 4, 2, 1, out);
+  CHECK(out[0] == 10.0f && out[1] == 10.0f && out[2] == 20.0f && out[3] == 20.0f);
+}
+
+TEST(attention_rejects_bad_head_ratio) {
+  float buf[16] = {};
+  CHECK(throws_invalid_argument([&] { llm::cpu::attention(buf, buf, buf, 1, 0, 4, 3, 1, buf); }));
+}
+
 TEST(ops_reject_bad_shapes) {
   float buf[4] = {};
   CHECK(throws_invalid_argument([&] { llm::cpu::rmsnorm(buf, buf, 1, 0, 1e-5f, buf); }));

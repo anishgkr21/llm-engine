@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 3  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 4  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -48,10 +48,21 @@ class Ops:
         lib.llm_rope_inv_freq.argtypes = [_c_int, _c_float, _c_int, _c_float, _c_float, _c_float, _c_int, _F32]
         lib.llm_rope_cos_sin.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
         lib.llm_rope_apply.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
+        lib.llm_attention.argtypes = [_F32, _F32, _F32, _c_int, _c_int, _c_int, _c_int, _c_int, _F32]
+        _h = ctypes.c_void_p
+        lib.llm_kv_cache_create.argtypes = [_c_int, _c_int, _c_int, _c_int, ctypes.POINTER(_h)]
+        lib.llm_kv_cache_destroy.argtypes, lib.llm_kv_cache_destroy.restype = [_h], None
+        lib.llm_kv_cache_write.argtypes = [_h, _c_int, _c_int, _c_int, _F32, _F32]
+        lib.llm_kv_cache_advance.argtypes = [_h, _c_int]
+        lib.llm_kv_cache_length.argtypes = [_h]
+        lib.llm_kv_cache_bytes.argtypes, lib.llm_kv_cache_bytes.restype = [_h], ctypes.c_int64
+        lib.llm_kv_cache_read.argtypes = [_h, _c_int, _c_int, _c_int, _F32, _F32]
         lib.llm_set_num_threads.argtypes = [_c_int]
         lib.llm_get_max_threads.argtypes = []
         for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
-                  lib.llm_rope_inv_freq, lib.llm_rope_cos_sin, lib.llm_rope_apply,
+                  lib.llm_rope_inv_freq, lib.llm_rope_cos_sin, lib.llm_rope_apply, lib.llm_attention,
+                  lib.llm_kv_cache_create, lib.llm_kv_cache_write, lib.llm_kv_cache_advance,
+                  lib.llm_kv_cache_length, lib.llm_kv_cache_read,
                   lib.llm_set_num_threads, lib.llm_get_max_threads):
             f.restype = _c_int
         self.lib = lib
@@ -130,8 +141,70 @@ class Ops:
         self._check(self.lib.llm_rope_apply(out, T, n_heads, head_dim, cos, sin))
         return out
 
+    def attention(self, q: np.ndarray, k: np.ndarray, v: np.ndarray, start_pos: int,
+                  n_heads: int, n_kv_heads: int) -> np.ndarray:
+        """q [T, n_heads*hd]; k, v [>= start_pos+T, n_kv_heads, hd] (or flattened rows)."""
+        q = np.ascontiguousarray(q, dtype=np.float32)
+        T = q.shape[0]
+        head_dim = q.shape[1] // n_heads
+        k = np.ascontiguousarray(k, dtype=np.float32).reshape(-1, n_kv_heads * head_dim)
+        v = np.ascontiguousarray(v, dtype=np.float32).reshape(-1, n_kv_heads * head_dim)
+        assert q.shape == (T, n_heads * head_dim) and k.shape == v.shape and k.shape[0] >= start_pos + T
+        out = np.empty_like(q)
+        self._check(self.lib.llm_attention(q, k, v, T, start_pos, n_heads, n_kv_heads, head_dim, out))
+        return out
+
+    def kv_cache(self, n_layers: int, max_seq: int, n_kv_heads: int, head_dim: int) -> "KVCache":
+        return KVCache(self, n_layers, max_seq, n_kv_heads, head_dim)
+
     def set_num_threads(self, n: int) -> None:
         self._check(self.lib.llm_set_num_threads(n))
 
     def max_threads(self) -> int:
         return self.lib.llm_get_max_threads()
+
+
+class KVCache:
+    """Owns an llm_kv_cache handle; use as a context manager (or call close())."""
+
+    def __init__(self, ops: Ops, n_layers: int, max_seq: int, n_kv_heads: int, head_dim: int):
+        self.ops, self.kv_dim = ops, n_kv_heads * head_dim
+        self.handle = ctypes.c_void_p()
+        ops._check(ops.lib.llm_kv_cache_create(n_layers, max_seq, n_kv_heads, head_dim,
+                                               ctypes.byref(self.handle)))
+
+    def write(self, layer: int, start_pos: int, k_rows: np.ndarray, v_rows: np.ndarray) -> None:
+        k = np.ascontiguousarray(k_rows, dtype=np.float32).reshape(-1, self.kv_dim)
+        v = np.ascontiguousarray(v_rows, dtype=np.float32).reshape(-1, self.kv_dim)
+        self.ops._check(self.ops.lib.llm_kv_cache_write(self.handle, layer, start_pos, k.shape[0], k, v))
+
+    def advance(self, T: int) -> None:
+        self.ops._check(self.ops.lib.llm_kv_cache_advance(self.handle, T))
+
+    @property
+    def length(self) -> int:
+        return self.ops.lib.llm_kv_cache_length(self.handle)
+
+    @property
+    def bytes(self) -> int:
+        return self.ops.lib.llm_kv_cache_bytes(self.handle)
+
+    def read(self, layer: int, start_pos: int, n: int) -> tuple[np.ndarray, np.ndarray]:
+        k = np.empty((n, self.kv_dim), dtype=np.float32)
+        v = np.empty((n, self.kv_dim), dtype=np.float32)
+        self.ops._check(self.ops.lib.llm_kv_cache_read(self.handle, layer, start_pos, n, k, v))
+        return k, v
+
+    def close(self) -> None:
+        if self.handle:
+            self.ops.lib.llm_kv_cache_destroy(self.handle)
+            self.handle = ctypes.c_void_p()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
