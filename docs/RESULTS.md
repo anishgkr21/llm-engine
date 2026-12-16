@@ -211,8 +211,11 @@ Measured 2026-12-16 at `27dbefc` (D16).
 |---|---|---|---|
 | Fast Python suite (`pytest -m "not slow"`) | 117 tests in 54 s | D16 | 2026-12-16, `27dbefc` |
 | Full Python suite (`pytest`) | 176 tests in 10.7 minutes | D16 | 2026-12-16, `27dbefc` |
+| C++ unit tests | 50 run, 0 failed | D17 | 2026-12-16, `a6e3ae6` |
+| Fast Python suite (`pytest -m "not slow"`) | 117 passed, 69 deselected, in 29.33 s | D17 | 2026-12-16, `a6e3ae6` |
+| Full Python suite (`pytest`) | 183 passed, 3 skipped (expected TinyLlama skips), in 1883.87 s (31 min 23 s) | D17 | 2026-12-16, `a6e3ae6` |
 
-The test counts and timings for `a6e3ae6` are not recorded in DESIGN.md or in a report yet, so they are not listed here. These timings describe the test suite, not the engine's speed.
+These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
 ## Not yet measured
 

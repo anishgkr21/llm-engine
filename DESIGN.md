@@ -48,7 +48,7 @@ The file has three parts:
 | 0 | 8 | char[8] | magic | `"LLMENG\0\0"` |
 | 8 | 4 | u32 | version | 1 |
 | 12 | 4 | u32 | reserved | 0 |
-| 16 | 8 | u64 | data_offset (from file start; multiple of 4096) | ~16384 |
+| 16 | 8 | u64 | data_offset (from file start; multiple of 4096) | 12288 |
 | 24 | 4 | i32 | dim | 2048 |
 | 28 | 4 | i32 | n_layers | 16 |
 | 32 | 4 | i32 | n_heads | 32 |
@@ -236,4 +236,9 @@ Approved 2026-12-14. The reference is `transformers` 5.27.1, running the model i
   - The `llm_generate` CLI prints the same ids and text on the milestone prompt.
   - Milestone output: "The capital of France is Paris. It is the most populous city in France and the country’s capital and largest city. Paris is the most populous urban area in the European Union and the"
   - None of the runs hit EOS within 32 tokens.
+- **Test suite at `a6e3ae6`** (clean rebuild, 2026-12-16):
+  - C++: 50 unit tests run, 0 failed (CTest passed).
+  - Fast Python suite (`pytest -m "not slow"`): 117 passed, 69 deselected, in 29.33 s.
+  - Full Python suite (`pytest`): 183 passed, 3 skipped, in 1883.87 s (31 min 23 s). The 3 skips are expected: TinyLlama has no `paragraph`/`unicode` generation cases and no C++ tokenizer for the CLI test.
+  - About 17 minutes of that full run was one test, Llama's prefill-then-decode check (its report was written at 16:59:22, after the preceding isolated test's at 16:42:35). At commit 7 the entire full suite took 10.7 minutes, and this test's code has not changed since commit 6. Per-test timings were not recorded in either run. Suspected cause: memory pressure paging the 4.94 GB of weights out of RAM. That is unconfirmed, since memory was not recorded during the run.
 - **Not yet:** top-p sampling (next), a C++ encoder (before Phase 4), and any speed measurement. Timing belongs in `bench/` (Phase 2), not in these tests.
