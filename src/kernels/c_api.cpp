@@ -12,6 +12,7 @@
 #include "model/weights.h"
 #include "runtime/generate.h"
 #include "runtime/kv_cache.h"
+#include "runtime/philox.h"
 
 struct llm_kv_cache {
   llm::KVCache cache;
@@ -281,5 +282,22 @@ int llm_set_num_threads(int n) {
 }
 
 int llm_get_max_threads(void) { return llm::cpu::max_threads(); }
+
+int llm_philox4x64(const uint64_t* counter, const uint64_t* key, uint64_t* out) {
+  return guarded([&] {
+    if (!counter || !key || !out) throw std::invalid_argument("philox: null pointer");
+    const auto block = llm::philox4x64({counter[0], counter[1], counter[2], counter[3]},
+                                       {key[0], key[1]});
+    std::copy(block.begin(), block.end(), out);
+  });
+}
+
+int llm_philox_uniform(uint64_t seed, uint64_t stream, uint64_t step0, int64_t n, double* out) {
+  return guarded([&] {
+    if (n < 0 || (n > 0 && !out)) throw std::invalid_argument("philox: need n >= 0 outputs");
+    for (int64_t i = 0; i < n; ++i)
+      out[i] = llm::philox_uniform(seed, stream, step0 + static_cast<uint64_t>(i));
+  });
+}
 
 }  // extern "C"

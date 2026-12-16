@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 7  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 8  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -82,6 +82,11 @@ class Ops:
                                                     ctypes.c_int64, _i64p]
         lib.llm_set_num_threads.argtypes = [_c_int]
         lib.llm_get_max_threads.argtypes = []
+        _u64 = ctypes.c_uint64
+        _U64 = np.ctypeslib.ndpointer(dtype=np.uint64, flags="C_CONTIGUOUS")
+        lib.llm_philox4x64.argtypes = [_U64, _U64, _U64]
+        lib.llm_philox_uniform.argtypes = [_u64, _u64, _u64, ctypes.c_int64,
+                                           np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS")]
         for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
                   lib.llm_rope_inv_freq, lib.llm_rope_cos_sin, lib.llm_rope_apply, lib.llm_attention,
                   lib.llm_kv_cache_create, lib.llm_kv_cache_write, lib.llm_kv_cache_advance,
@@ -91,7 +96,8 @@ class Ops:
                   lib.llm_model_generate_greedy,
                   lib.llm_tokenizer_load, lib.llm_tokenizer_n_tokens, lib.llm_tokenizer_decode,
                   lib.llm_tokenizer_stream_decode,
-                  lib.llm_set_num_threads, lib.llm_get_max_threads):
+                  lib.llm_set_num_threads, lib.llm_get_max_threads,
+                  lib.llm_philox4x64, lib.llm_philox_uniform):
             f.restype = _c_int
         self.lib = lib
         if lib.llm_abi_version() != ABI_VERSION:
@@ -190,6 +196,21 @@ class Ops:
 
     def max_threads(self) -> int:
         return self.lib.llm_get_max_threads()
+
+    def philox4x64(self, counter, key) -> list[int]:
+        """One Philox4x64-10 block: 4 words for counter (4 words) and key (2 words)."""
+        c = np.array(counter, dtype=np.uint64)
+        k = np.array(key, dtype=np.uint64)
+        assert c.shape == (4,) and k.shape == (2,)
+        out = np.empty(4, dtype=np.uint64)
+        self._check(self.lib.llm_philox4x64(c, k, out))
+        return [int(x) for x in out]
+
+    def philox_uniform(self, seed: int, stream: int, step0: int, n: int) -> np.ndarray:
+        """[n] f64: the sampler's uniform draws for steps step0 .. step0+n-1."""
+        out = np.empty(n, dtype=np.float64)
+        self._check(self.lib.llm_philox_uniform(seed, stream, step0, n, out))
+        return out
 
 
 class KVCache:

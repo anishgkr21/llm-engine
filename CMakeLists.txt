@@ -68,6 +68,7 @@ add_executable(run_tests
   tests/test_cpu_model.cpp
   tests/test_tokenizer.cpp
   tests/test_generate.cpp
+  tests/test_philox.cpp
 )
 target_include_directories(run_tests PRIVATE tests)
 target_link_libraries(run_tests PRIVATE llm_core)

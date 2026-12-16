@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 7
+#define LLM_ABI_VERSION 8
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -125,6 +125,13 @@ LLM_API int llm_tokenizer_stream_decode(const llm_tokenizer* tok, const int32_t*
 /* OpenMP threads used by parallel ops. max_threads is 1 without OpenMP. */
 LLM_API int llm_set_num_threads(int n);
 LLM_API int llm_get_max_threads(void);
+
+/* Philox4x64-10 random numbers (src/runtime/philox.h, DESIGN.md D18).
+ * philox4x64: out[0..4) = one block for counter[0..4) and key[0..2).
+ * philox_uniform: out[i] = llm::philox_uniform(seed, stream, step0 + i) for i in [0, n). */
+LLM_API int llm_philox4x64(const uint64_t* counter, const uint64_t* key, uint64_t* out);
+LLM_API int llm_philox_uniform(uint64_t seed, uint64_t stream, uint64_t step0, int64_t n,
+                               double* out);
 
 #ifdef __cplusplus
 }

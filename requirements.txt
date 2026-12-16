@@ -9,3 +9,4 @@ huggingface_hub==2.7.0
 pytest==9.2.0
 torch==2.15.0  # reference only (reading bf16 safetensors independently); the CPU build is enough
 transformers==5.27.1  # reference model + tokenizer for tests (tests/python/hf_reference.py)
+scipy==1.18.1  # statistical tests of the sampler (tests/python/test_philox.py)

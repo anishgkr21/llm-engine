@@ -242,3 +242,41 @@ Approved 2026-12-14. The reference is `transformers` 5.27.1, running the model i
   - Full Python suite (`pytest`): 183 passed, 3 skipped, in 1883.87 s (31 min 23 s). The 3 skips are expected: TinyLlama has no `paragraph`/`unicode` generation cases and no C++ tokenizer for the CLI test.
   - About 17 minutes of that full run was one test, Llama's prefill-then-decode check (its report was written at 16:59:22, after the preceding isolated test's at 16:42:35). At commit 7 the entire full suite took 10.7 minutes, and this test's code has not changed since commit 6. Per-test timings were not recorded in either run. Suspected cause: memory pressure paging the 4.94 GB of weights out of RAM. That is unconfirmed, since memory was not recorded during the run.
 - **Not yet:** top-p sampling (next), a C++ encoder (before Phase 4), and any speed measurement. Timing belongs in `bench/` (Phase 2), not in these tests.
+
+### D18. Sampling: temperature, top-k, top-p and the random number generator
+Built in three commits: 9a the generator, 9b the filter, 9c the sampler and generation loop. Decisions approved 2026-12-16:
+- **Match HF's real default chain.** For Llama 3.2, `generate(do_sample=True)` runs Temperature(0.6) → TopK(50) → TopP(0.9). `generation_config.json` sets temperature and top-p, and `generate()` fills top-k = 50 from `_get_default_generation_params()`. So top-k is included, applied in that order.
+- **Exact where possible.** Temperature (`logits / float32(T)`) and top-k (keep every logit ≥ the k-th largest, so ties at the cutoff are all kept) can be, and will be, bit-identical to HF. Top-p uses HF's rule exactly: remove sorted-ascending tokens whose cumulative probability is ≤ `float32(1 − top_p)`, with `1 − top_p` computed in double; always keep the most likely token. So `top_p` is a double in our API.
+- **Probabilities in double, not torch's fp32 softmax.** torch's fp32 softmax over 128,256 logits is up to 220 ULP from the exact value (checked against an exact computation, 2026-12-16). Copying that error would mean copying torch's summation order. We compute in double (as D11) and apply HF's rule to the more accurate values. Every kept-set disagreement with HF must then be explained, by row and reason, in a test report.
+- **Ties: the lower token id counts as more likely.** `torch.sort(stable=False)` on CPU does not keep tied values in index order (checked), so HF's choice among tied tokens at the top-p cutoff is not defined by any rule. Ours is deterministic. In all 278 real logit rows from our test prompts, every row has exact ties somewhere, but none had a tie straddling the cutoff at T 0.6 / k 50 / p 0.9.
+- **Temperature 0 means greedy** (as in llama.cpp and the OpenAI API). HF rejects it.
+- **RNG: Philox4x64-10** (`src/runtime/philox.h`, header-only, commit 9a):
+  - **Why counter-based:** a block of four 64-bit words is a pure function of a 256-bit counter and a 128-bit key, with no state. Draw `step` of request `stream` under `seed` uses key = {seed, 0} and counter = {step, stream, 0, 0}, word 0 only, converted to [0, 1) as `(x >> 11) · 2⁻⁵³` (53 random bits, numpy's conversion). A request's samples therefore don't depend on what ran before it or in the same batch, which Phase 4's continuous batching needs for reproducible output. A stateful generator (mt19937, xoshiro) would need per-request state threaded through the scheduler.
+  - **Why Philox in particular:** it is the generator family used by cuRAND's default and by PyTorch's CUDA generator (both the 4x32 variant), so the design carries over if sampling moves to the GPU. numpy ships an independent Philox4x64-10 to test against.
+  - **Rejected: `std::mt19937` + `std::discrete_distribution`.** The engine is fully specified, but the distributions are implementation-defined: libstdc++ and MSVC give different samples for the same seed, which breaks reproducibility across machines. **Rejected: matching torch's random numbers.** Not attempted; the tests compare filtered sets and distributions, not individual draws.
+  - **Portability:** the 64×64 → 128-bit multiply uses `unsigned __int128` where the compiler has it, and a 32-bit-pieces version otherwise (MSVC). The two are checked equal on 100,000 random pairs.
+  - C bridge ABI 8: `llm_philox4x64`, `llm_philox_uniform`.
+  - **Test dependency:** scipy 1.18.1 is pinned in `requirements.txt` for the statistical tests, so p-values come from a well-tested library rather than our own statistics code.
+- **Measured, commit 9a:**
+  - `tests/test_philox.cpp`: Random123's three published known-answer vectors for philox4x64-10 (all zeros, all ones, digits of pi) match. Each was checked against numpy before being copied in.
+  - `tests/python/test_philox.py`:
+    - 556 blocks match `numpy.random.Philox` bit for bit: every edge value (0, 1, 2, 2³²−1, 2³², 2⁶³, 2⁶⁴−2, 2⁶⁴−1) in every counter and key word, plus 500 random (counter, key) pairs.
+    - Consecutive counters match across carries out of word 0, through three words, and across the 256-bit wrap to 0.
+    - `philox_uniform` equals numpy's `Generator.random()` on the same blocks for 10,000 steps in each of 3 (seed, stream, step) cases, including all inputs at 2⁶⁴−1.
+  - KS uniformity test (report `build/reports/philox_uniformity_ks.txt`). The pass threshold p ≥ 0.001 was fixed before running:
+
+    | Draws | n | KS D | p |
+    |---|---|---|---|
+    | step axis, seed 0, stream 0 | 1,000,000 | 7.300e-04 | 0.6607 |
+    | step axis, seed 12345, stream 1 | 1,000,000 | 1.158e-03 | 0.1365 |
+    | step axis, seed 2⁶⁴−1, stream 2⁶⁴−1 | 1,000,000 | 8.119e-04 | 0.5247 |
+    | stream axis, seed 99, step 5 | 20,000 | 6.456e-03 | 0.3734 |
+    | negative control: the previous 1M draws raised to the power 1.05 (must fail) | 1,000,000 | 1.836e-02 | 0.0000 |
+
+    The control shows that at n = 1M, the test rejects a CDF shifted by at most about 0.018.
+  - Test suite: 54 C++ tests, 0 failed; fast Python suite 125 passed, 69 deselected, in 30.26 s.
+
+### D19. Order of work after the CPU engine
+- **Choice (approved 2026-12-16):** finish sampling (D18), then the rest of Phase 1 (the naive CUDA kernels, each checked against the CPU reference, plus GPU weight upload), then Phase 2.
+- **Why:** CLAUDE.md's Phase 1 still lists the CUDA kernels, and every Phase 2 measurement (GPU memory, Nsight, bandwidth vs peak, baselines on the same GPU) needs the GPU forward pass. Benchmarking the CPU reference would mean nothing: it accumulates in double on purpose (D11), and D2 says fp32 speed numbers mean nothing anyway.
+- **Constraint:** the dev PC has no NVIDIA GPU (Intel Iris Xe; no `nvidia-smi`, `nvcc`, `nsys` or `ncu`). All CUDA work runs on Kaggle's T4, which needs a Linux build path first.
