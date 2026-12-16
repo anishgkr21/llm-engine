@@ -151,6 +151,20 @@ def test_config_reads_nested_rope_parameters():
     assert cfg.rope_theta == 500000.0 and cfg.rope_scaling_type == llmbin.ROPE_SCALING_LLAMA3
 
 
+def test_config_reads_transformers5_saved_config(tmp_path):
+    """A config.json written by transformers 5's save_pretrained: it omits top-level
+    rope_theta / rope_scaling and keeps them only inside rope_parameters."""
+    from transformers import LlamaConfig
+    LlamaConfig(hidden_size=64, num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                intermediate_size=128, num_hidden_layers=1, vocab_size=10, max_position_embeddings=131072,
+                rope_parameters={**LLAMA3_SCALING, "rope_theta": 500000.0}).save_pretrained(tmp_path)
+    hf = json.loads((tmp_path / "config.json").read_text())
+    assert "rope_theta" not in hf and "rope_scaling" not in hf  # only the nested form
+    cfg = convert.config_from_hf(hf)
+    assert cfg.rope_theta == 500000.0 and cfg.rope_scaling_type == llmbin.ROPE_SCALING_LLAMA3
+    assert (cfg.rope_factor, cfg.rope_orig_max_pos) == (32.0, 8192)
+
+
 # ---------------------------------------------------------------- real checkpoints
 
 @pytest.mark.parametrize("repo", list(REAL_MODELS))
