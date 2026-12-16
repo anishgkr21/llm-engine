@@ -24,6 +24,8 @@ add_library(llm_core
   src/model/tokenizer.cpp
   src/kernels/cpu_ops.cpp
   src/runtime/kv_cache.cpp
+  src/runtime/sampler.cpp
+  src/runtime/generate.cpp
 )
 target_include_directories(llm_core PUBLIC src)
 set_target_properties(llm_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -65,10 +67,19 @@ add_executable(run_tests
   tests/test_kv_cache.cpp
   tests/test_cpu_model.cpp
   tests/test_tokenizer.cpp
+  tests/test_generate.cpp
 )
 target_include_directories(run_tests PRIVATE tests)
 target_link_libraries(run_tests PRIVATE llm_core)
 add_test(NAME unit_tests COMMAND run_tests)
+
+# Greedy generation from the command line (DESIGN.md D17).
+add_executable(llm_generate src/cli/generate.cpp)
+target_link_libraries(llm_generate PRIVATE llm_core)
+if(MINGW)
+  # Runs as a subprocess of the tests; no dependency on MinGW DLLs being on PATH.
+  target_link_options(llm_generate PRIVATE -static)
+endif()
 
 # Test helper driven by tests/python/test_loader.py.
 add_executable(dump_weights tests/dump_weights.cpp)

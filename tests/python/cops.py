@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 6  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 7  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -71,6 +71,8 @@ class Ops:
         lib.llm_model_run_head.argtypes = [_h, _F32, _c_int, _F32, TRACE_FN, _p]
         lib.llm_model_reset.argtypes = [_h]
         lib.llm_model_cache_length.argtypes = [_h]
+        lib.llm_model_generate_greedy.argtypes = [_h, _I32, _c_int, _c_int, _I32, _c_int, _I32, _F32,
+                                                  ctypes.POINTER(_c_int), ctypes.POINTER(_c_int)]
         _i64p = ctypes.POINTER(ctypes.c_int64)
         lib.llm_tokenizer_load.argtypes = [ctypes.c_char_p, ctypes.POINTER(_h)]
         lib.llm_tokenizer_destroy.argtypes, lib.llm_tokenizer_destroy.restype = [_h], None
@@ -86,6 +88,7 @@ class Ops:
                   lib.llm_kv_cache_length, lib.llm_kv_cache_read,
                   lib.llm_model_load, lib.llm_model_forward, lib.llm_model_run_layer,
                   lib.llm_model_run_head, lib.llm_model_reset, lib.llm_model_cache_length,
+                  lib.llm_model_generate_greedy,
                   lib.llm_tokenizer_load, lib.llm_tokenizer_n_tokens, lib.llm_tokenizer_decode,
                   lib.llm_tokenizer_stream_decode,
                   lib.llm_set_num_threads, lib.llm_get_max_threads):
@@ -285,6 +288,18 @@ class Model:
 
     def reset(self) -> None:
         self.ops._check(self.ops.lib.llm_model_reset(self.handle))
+
+    def generate_greedy(self, prompt, max_new: int, stop_ids=()) -> tuple[list[int], list[float], bool]:
+        """(generated ids, top-2 logit gap per step, stopped at a stop id)."""
+        prompt = np.ascontiguousarray(prompt, dtype=np.int32)
+        stop = np.ascontiguousarray(list(stop_ids) or [0], dtype=np.int32)
+        toks = np.zeros(max(max_new, 1), dtype=np.int32)
+        gaps = np.zeros(max(max_new, 1), dtype=np.float32)
+        n, stopped = _c_int(), _c_int()
+        self.ops._check(self.ops.lib.llm_model_generate_greedy(
+            self.handle, prompt, len(prompt), max_new, stop, len(stop_ids), toks, gaps,
+            ctypes.byref(n), ctypes.byref(stopped)))
+        return toks[:n.value].tolist(), gaps[:n.value].tolist(), bool(stopped.value)
 
     @property
     def cache_length(self) -> int:

@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 6
+#define LLM_ABI_VERSION 7
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -96,6 +96,14 @@ LLM_API int llm_model_run_head(llm_model* model, const float* x, int T, float* l
                                llm_trace_fn trace, void* user);
 LLM_API int llm_model_reset(llm_model* model);
 LLM_API int llm_model_cache_length(const llm_model* model); /* -1 for NULL */
+/* Greedy generation (llm::generate_greedy): starts a new sequence from prompt [n_prompt],
+ * generates up to max_new tokens, stopping after any of stop_ids [n_stop]. Writes the
+ * generated tokens and each step's top-2 logit gap (out_tokens, out_gaps: room for
+ * max_new each), their count to *n_out, and 1/0 to *stopped. */
+LLM_API int llm_model_generate_greedy(llm_model* model, const int32_t* prompt, int n_prompt,
+                                      int max_new, const int32_t* stop_ids, int n_stop,
+                                      int32_t* out_tokens, float* out_gaps, int* n_out,
+                                      int* stopped);
 
 /* Tokenizer (llm::Tokenizer over tokenizer.bin, DESIGN.md D16). Decoding only.
  * decode: writes the concatenated bytes of ids[0..n) to buf (no terminating NUL) and

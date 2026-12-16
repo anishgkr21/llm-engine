@@ -217,3 +217,23 @@ Approved 2026-12-14. The reference is `transformers` 5.27.1, running the model i
   - 200 random id sequences, biased towards partial tokens: the stream output always equals `decode()`.
   - C++ unit tests cover every 4-token sequence over a hand-made vocabulary (14,641 sequences) and 7 kinds of corrupt file.
 - **Tests now have a `slow` marker:** it is applied automatically (in `conftest.py`) to any test using a real-model fixture (`converted_model`, `hf_reference`, `engine`, `generation`). `pytest -m "not slow"` runs everything else, including tiny-model HF comparisons and the real tokenizer tests. Measured on this PC (commit 7): 117 tests in 54 s, against 10.7 minutes for all 176. Plain `pytest` runs the full suite.
+
+### D17. Greedy generation and the Phase 1 milestone
+- **Implementation (commit 8):** `llm::argmax` (ties to the lowest index, like `torch.argmax`; a NaN logit throws) and `llm::top2_gap` are in `src/runtime/sampler`. `llm::generate_greedy` in `src/runtime/generate` resets the cache and prefills the prompt in one forward call. It then repeats: argmax of the last logits, report the token, stop if it is a stop id (included in the output, like HF), otherwise feed it back as a one-token forward call. The last generated token is never fed back, so a run uses `prompt + max_new − 1` positions; that is what the `max_seq` check counts. C bridge ABI 7: `llm_model_generate_greedy`.
+- **CLI:** `llm_generate --model M.bin --tokenizer T.bin --tokens ID,... [--max-new N]` streams text through `StreamDecoder` to stdout and writes the generated ids to stderr. It takes token ids because encoding is still in Python (D3). It lives in `src/cli/`, a folder not in the CLAUDE.md layout: it is a thin program over the library, and the Phase 4 server will replace it as the main entry point.
+- **Reference:** `tests/python/hf_generate.py` runs `model.generate(do_sample=False, max_new_tokens=32)` in fp32 eager mode, in a subprocess, with `temperature/top_p/top_k=None` to override the base model's sampling defaults. It records the generated ids and each step's top-2 gap from the raw logits (`output_logits=True`).
+- **Measured, commit 8 (`tests/python/test_generate.py`):** reports are in `build/reports/generate_*.txt`. 32 new tokens per case, BOS included in the prompt:
+
+  | Model | Prompt | Tokens equal to HF | Smallest top-2 gap (ours / HF) |
+  |---|---|---|---|
+  | Llama 3.2 1B | short, "The capital of France is" (the milestone) | 32/32 | 0.0185 / 0.0185 |
+  | Llama 3.2 1B | paragraph (92 tokens) | 32/32 | 0.0090 / 0.0090 |
+  | Llama 3.2 1B | unicode (32 tokens) | 32/32 | 0.1315 / 0.1315 |
+  | TinyLlama 1.1B | short | 32/32 | 0.0187 / 0.0186 |
+
+  - Our top-2 gaps agree with HF's to within 1e-4 at every step. The closest call, a gap of 0.009 on the paragraph, is about 300× the largest logit error measured in D13.
+  - The text decoded by the C++ `StreamDecoder` equals HF's `decode(skip_special_tokens=True, clean_up_tokenization_spaces=False)` on every Llama case.
+  - The `llm_generate` CLI prints the same ids and text on the milestone prompt.
+  - Milestone output: "The capital of France is Paris. It is the most populous city in France and the country’s capital and largest city. Paris is the most populous urban area in the European Union and the"
+  - None of the runs hit EOS within 32 tokens.
+- **Not yet:** top-p sampling (next), a C++ encoder (before Phase 4), and any speed measurement. Timing belongs in `bench/` (Phase 2), not in these tests.
