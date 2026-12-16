@@ -7,6 +7,7 @@
 
 #include "kernels/cpu_ops.h"
 #include "model/cpu_model.h"
+#include "model/tokenizer.h"
 #include "model/weights.h"
 #include "runtime/kv_cache.h"
 
@@ -17,6 +18,10 @@ struct llm_kv_cache {
 struct llm_model {
   llm::WeightFile file;  // owns the weights; model holds pointers into it
   llm::CpuModel model;
+};
+
+struct llm_tokenizer {
+  llm::Tokenizer tok;
 };
 
 namespace {
@@ -59,6 +64,22 @@ llm::TraceFn make_trace(llm_trace_fn fn, void* user) {
 llm::CpuModel& model_of(llm_model* m) {
   if (!m) throw std::invalid_argument("model: null handle");
   return m->model;
+}
+
+const llm::Tokenizer& tokenizer_of(const llm_tokenizer* t, const int32_t* ids, int n) {
+  if (!t) throw std::invalid_argument("tokenizer: null handle");
+  if (n < 0 || (n > 0 && !ids)) throw std::invalid_argument("tokenizer: need n >= 0 ids");
+  return t->tok;
+}
+
+// Copies s into a caller buffer of cap bytes (nothing if buf is null).
+void copy_out(const std::string& s, char* buf, int64_t cap) {
+  if (!buf) return;
+  if (cap < static_cast<int64_t>(s.size())) {
+    throw std::invalid_argument("tokenizer: buffer of " + std::to_string(cap) + " bytes, need " +
+                                std::to_string(s.size()));
+  }
+  std::memcpy(buf, s.data(), s.size());
 }
 
 }  // namespace
@@ -196,6 +217,42 @@ int llm_model_reset(llm_model* model) {
 
 int llm_model_cache_length(const llm_model* model) {
   return model ? model->model.cache().length() : -1;
+}
+
+int llm_tokenizer_load(const char* path, llm_tokenizer** out) {
+  return guarded([&] {
+    if (!out || !path) throw std::invalid_argument("tokenizer: null pointer");
+    *out = nullptr;
+    *out = new llm_tokenizer{llm::Tokenizer::load(path)};
+  });
+}
+
+void llm_tokenizer_destroy(llm_tokenizer* tok) { delete tok; }
+
+int llm_tokenizer_n_tokens(const llm_tokenizer* tok) { return tok ? tok->tok.n_tokens() : -1; }
+
+int llm_tokenizer_decode(const llm_tokenizer* tok, const int32_t* ids, int n, int skip_special,
+                         char* buf, int64_t cap, int64_t* len) {
+  return guarded([&] {
+    const std::string s = tokenizer_of(tok, ids, n).decode(ids, n, skip_special != 0);
+    if (len) *len = static_cast<int64_t>(s.size());
+    copy_out(s, buf, cap);
+  });
+}
+
+int llm_tokenizer_stream_decode(const llm_tokenizer* tok, const int32_t* ids, int n,
+                                int skip_special, char* buf, int64_t cap, int64_t* chunk_lens) {
+  return guarded([&] {
+    llm::StreamDecoder stream(tokenizer_of(tok, ids, n), skip_special != 0);
+    if (!chunk_lens) throw std::invalid_argument("tokenizer: null chunk_lens");
+    std::string all;
+    for (int i = 0; i <= n; ++i) {
+      const std::string chunk = (i < n) ? stream.push(ids[i]) : stream.flush();
+      chunk_lens[i] = static_cast<int64_t>(chunk.size());
+      all += chunk;
+    }
+    copy_out(all, buf, cap);
+  });
 }
 
 int llm_set_num_threads(int n) {

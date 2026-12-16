@@ -21,6 +21,7 @@ endif()
 add_library(llm_core
   src/model/weights.cpp
   src/model/cpu_model.cpp
+  src/model/tokenizer.cpp
   src/kernels/cpu_ops.cpp
   src/runtime/kv_cache.cpp
 )
@@ -63,6 +64,7 @@ add_executable(run_tests
   tests/test_cpu_ops.cpp
   tests/test_kv_cache.cpp
   tests/test_cpu_model.cpp
+  tests/test_tokenizer.cpp
 )
 target_include_directories(run_tests PRIVATE tests)
 target_link_libraries(run_tests PRIVATE llm_core)

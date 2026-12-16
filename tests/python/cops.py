@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 5  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 6  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -71,6 +71,13 @@ class Ops:
         lib.llm_model_run_head.argtypes = [_h, _F32, _c_int, _F32, TRACE_FN, _p]
         lib.llm_model_reset.argtypes = [_h]
         lib.llm_model_cache_length.argtypes = [_h]
+        _i64p = ctypes.POINTER(ctypes.c_int64)
+        lib.llm_tokenizer_load.argtypes = [ctypes.c_char_p, ctypes.POINTER(_h)]
+        lib.llm_tokenizer_destroy.argtypes, lib.llm_tokenizer_destroy.restype = [_h], None
+        lib.llm_tokenizer_n_tokens.argtypes = [_h]
+        lib.llm_tokenizer_decode.argtypes = [_h, _I32, _c_int, _c_int, ctypes.c_char_p, ctypes.c_int64, _i64p]
+        lib.llm_tokenizer_stream_decode.argtypes = [_h, _I32, _c_int, _c_int, ctypes.c_char_p,
+                                                    ctypes.c_int64, _i64p]
         lib.llm_set_num_threads.argtypes = [_c_int]
         lib.llm_get_max_threads.argtypes = []
         for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
@@ -79,6 +86,8 @@ class Ops:
                   lib.llm_kv_cache_length, lib.llm_kv_cache_read,
                   lib.llm_model_load, lib.llm_model_forward, lib.llm_model_run_layer,
                   lib.llm_model_run_head, lib.llm_model_reset, lib.llm_model_cache_length,
+                  lib.llm_tokenizer_load, lib.llm_tokenizer_n_tokens, lib.llm_tokenizer_decode,
+                  lib.llm_tokenizer_stream_decode,
                   lib.llm_set_num_threads, lib.llm_get_max_threads):
             f.restype = _c_int
         self.lib = lib
@@ -284,6 +293,58 @@ class Model:
     def close(self) -> None:
         if self.handle:
             self.ops.lib.llm_model_destroy(self.handle)
+            self.handle = ctypes.c_void_p()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+
+class Tokenizer:
+    """llm::Tokenizer over a tokenizer.bin (decoding only). Returns bytes, not str:
+    a token sequence need not be valid UTF-8."""
+
+    def __init__(self, ops: Ops, path):
+        self.ops = ops
+        self.handle = ctypes.c_void_p()
+        ops._check(ops.lib.llm_tokenizer_load(os.fsencode(path), ctypes.byref(self.handle)))
+
+    @property
+    def n_tokens(self) -> int:
+        return self.ops.lib.llm_tokenizer_n_tokens(self.handle)
+
+    def decode(self, ids, skip_special: bool = False) -> bytes:
+        ids = np.ascontiguousarray(ids, dtype=np.int32)
+        n = ctypes.c_int64()
+        self.ops._check(self.ops.lib.llm_tokenizer_decode(self.handle, ids, len(ids), int(skip_special),
+                                                          None, 0, ctypes.byref(n)))
+        buf = ctypes.create_string_buffer(max(n.value, 1))
+        self.ops._check(self.ops.lib.llm_tokenizer_decode(self.handle, ids, len(ids), int(skip_special),
+                                                          buf, n.value, ctypes.byref(n)))
+        return buf.raw[:n.value]
+
+    def stream_decode(self, ids, skip_special: bool = False) -> list[bytes]:
+        """The chunks a streaming decoder emits: one per id, then the final flush."""
+        ids = np.ascontiguousarray(ids, dtype=np.int32)
+        total = len(self.decode(ids, skip_special))
+        lens = (ctypes.c_int64 * (len(ids) + 1))()
+        buf = ctypes.create_string_buffer(max(total, 1))
+        self.ops._check(self.ops.lib.llm_tokenizer_stream_decode(
+            self.handle, ids, len(ids), int(skip_special), buf, total, lens))
+        out, pos = [], 0
+        for n in lens:
+            out.append(buf.raw[pos:pos + n])
+            pos += n
+        return out
+
+    def close(self) -> None:
+        if self.handle:
+            self.ops.lib.llm_tokenizer_destroy(self.handle)
             self.handle = ctypes.c_void_p()
 
     def __enter__(self):

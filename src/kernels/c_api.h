@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 5
+#define LLM_ABI_VERSION 6
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -96,6 +96,23 @@ LLM_API int llm_model_run_head(llm_model* model, const float* x, int T, float* l
                                llm_trace_fn trace, void* user);
 LLM_API int llm_model_reset(llm_model* model);
 LLM_API int llm_model_cache_length(const llm_model* model); /* -1 for NULL */
+
+/* Tokenizer (llm::Tokenizer over tokenizer.bin, DESIGN.md D16). Decoding only.
+ * decode: writes the concatenated bytes of ids[0..n) to buf (no terminating NUL) and
+ *   sets *len to their count. With buf NULL, only *len is set. It is an error if buf is
+ *   not NULL and cap < *len.
+ * stream_decode: runs llm::StreamDecoder over ids: chunk i (0 <= i < n) is what
+ *   push(ids[i]) returned, chunk n is flush(). Chunks are written back to back into buf
+ *   (cap as for decode) and chunk_lens[0..n] gets their lengths. */
+typedef struct llm_tokenizer llm_tokenizer;
+LLM_API int llm_tokenizer_load(const char* path, llm_tokenizer** out);
+LLM_API void llm_tokenizer_destroy(llm_tokenizer* tok);
+LLM_API int llm_tokenizer_n_tokens(const llm_tokenizer* tok); /* -1 for NULL */
+LLM_API int llm_tokenizer_decode(const llm_tokenizer* tok, const int32_t* ids, int n,
+                                 int skip_special, char* buf, int64_t cap, int64_t* len);
+LLM_API int llm_tokenizer_stream_decode(const llm_tokenizer* tok, const int32_t* ids, int n,
+                                        int skip_special, char* buf, int64_t cap,
+                                        int64_t* chunk_lens);
 
 /* OpenMP threads used by parallel ops. max_threads is 1 without OpenMP. */
 LLM_API int llm_set_num_threads(int n);

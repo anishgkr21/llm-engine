@@ -8,6 +8,16 @@ REPO = Path(__file__).resolve().parents[2]
 # Make tools/ importable (convert.py, llmbin.py) without packaging it.
 sys.path.insert(0, str(REPO / "tools"))
 
+# Fixtures that convert a real 1B checkpoint, run HF on it, or load it into the
+# engine. Any test using one is marked slow, so `pytest -m "not slow"` stays fast.
+SLOW_FIXTURES = {"converted_model", "hf_reference", "engine", "generation"}
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if SLOW_FIXTURES & set(getattr(item, "fixturenames", ())):
+            item.add_marker(pytest.mark.slow)
+
 
 @pytest.fixture(scope="session")
 def converted_model(tmp_path_factory):
