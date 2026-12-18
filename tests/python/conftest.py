@@ -27,15 +27,14 @@ def converted_model(tmp_path_factory):
     multi-GB outputs at the end. Skips if the checkpoint is not in the local HF cache.
     """
     import convert
-    from huggingface_hub import snapshot_download
+    from helpers import hf_snapshot
 
     cache: dict = {}
 
     def get(repo: str):
         if repo not in cache:
             try:
-                src = Path(snapshot_download(repo, allow_patterns=convert.HF_PATTERNS,
-                                             local_files_only=True))
+                src = hf_snapshot(repo)  # the pinned revision (D1)
             except Exception:
                 pytest.skip(f"{repo} is not in the local Hugging Face cache")
             out = tmp_path_factory.mktemp("real") / "model.bin"

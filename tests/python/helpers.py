@@ -29,11 +29,15 @@ LLAMA3_SCALING = dict(rope_type="llama3", factor=32.0, low_freq_factor=1.0,
 # "header" is the raw header fields at the byte offsets documented in D6:
 # (rope_theta@60, rope_scaling_type@64, rope_factor@68, low_freq@72, high_freq@76,
 #  orig_max_pos@80, tied_embeddings@84).
+# "revision" is the exact Hugging Face commit every result was measured on (DESIGN.md D1);
+# tests load that revision only, never whatever "main" points to today.
 REAL_MODELS = {
     "TinyLlama/TinyLlama-1.1B-Chat-v1.0": dict(
+        revision="fe8a4ea1ffedaf415f4da2f062534de366a451e6",
         n_tensors=201, params=1_100_048_384,
         header=(10000.0, 0, 0.0, 0.0, 0.0, 0, 0)),
     "meta-llama/Llama-3.2-1B": dict(
+        revision="4e20de362430cd3b72f300e6b0f18e50e7166e08",
         n_tensors=146, params=1_235_814_400,
         header=(500000.0, 1, 32.0, 1.0, 4.0, 8192, 1)),
 }
@@ -57,11 +61,15 @@ PROMPTS = {
 HF_REFERENCE_SCRIPT = Path(__file__).with_name("hf_reference.py")
 
 
-def hf_snapshot(repo: str) -> Path:
-    """Local HF snapshot directory for repo. Raises if it is not in the cache."""
+HF_SNAPSHOT_PATTERNS = [*convert.HF_PATTERNS, "tokenizer*", "generation_config.json"]
+
+
+def hf_snapshot(repo: str, local_files_only: bool = True) -> Path:
+    """HF snapshot directory for repo at its pinned revision (REAL_MODELS). Raises if it
+    is not in the local cache, unless local_files_only is False (then it downloads)."""
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(repo, local_files_only=True,
-                                  allow_patterns=[*convert.HF_PATTERNS, "tokenizer*", "generation_config.json"]))
+    return Path(snapshot_download(repo, revision=REAL_MODELS[repo]["revision"],
+                                  local_files_only=local_files_only, allow_patterns=HF_SNAPSHOT_PATTERNS))
 
 
 def hf_tensor(repo: str, name: str) -> torch.Tensor:

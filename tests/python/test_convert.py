@@ -191,3 +191,14 @@ def test_roundtrip_real_model(converted_model, repo):
         del arr
         seen.add(name)
     assert seen == set(m.tensors)
+
+
+@pytest.mark.parametrize("repo", list(REAL_MODELS))
+def test_real_model_snapshot_is_the_pinned_revision(repo):
+    """Tests read each checkpoint at the revision every result was measured on (D1)."""
+    from helpers import hf_snapshot
+    try:
+        snap = hf_snapshot(repo)
+    except Exception:
+        pytest.skip(f"{repo} at its pinned revision is not in the local Hugging Face cache")
+    assert snap.name == REAL_MODELS[repo]["revision"]
