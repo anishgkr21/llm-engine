@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 9  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 10  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -91,6 +91,11 @@ class Ops:
         lib.llm_apply_temperature.argtypes = [_F32, _c_int, _c_float, _F32]
         lib.llm_filter_logits.argtypes = [_F32, _c_int, _c_float, _c_int, ctypes.c_double, _I32, _F64,
                                           ctypes.POINTER(_c_int)]
+        lib.llm_sample.argtypes = [_F32, _c_int, _c_float, _c_int, ctypes.c_double, _u64, _u64, _u64,
+                                   ctypes.c_int64, _I32]
+        lib.llm_model_generate_sample.argtypes = [_h, _I32, _c_int, _c_int, _I32, _c_int, _c_float, _c_int,
+                                                  ctypes.c_double, _u64, _u64, _I32, _F64, _I32,
+                                                  ctypes.POINTER(_c_int), ctypes.POINTER(_c_int)]
         for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
                   lib.llm_rope_inv_freq, lib.llm_rope_cos_sin, lib.llm_rope_apply, lib.llm_attention,
                   lib.llm_kv_cache_create, lib.llm_kv_cache_write, lib.llm_kv_cache_advance,
@@ -102,7 +107,8 @@ class Ops:
                   lib.llm_tokenizer_stream_decode,
                   lib.llm_set_num_threads, lib.llm_get_max_threads,
                   lib.llm_philox4x64, lib.llm_philox_uniform,
-                  lib.llm_apply_temperature, lib.llm_filter_logits):
+                  lib.llm_apply_temperature, lib.llm_filter_logits, lib.llm_sample,
+                  lib.llm_model_generate_sample):
             f.restype = _c_int
         self.lib = lib
         if lib.llm_abi_version() != ABI_VERSION:
@@ -237,6 +243,15 @@ class Ops:
                                                ctypes.byref(m)))
         return ids[:m.value].copy(), probs[:m.value].copy()
 
+    def sample(self, logits: np.ndarray, temperature: float, top_k: int = 0, top_p: float = 1.0,
+               seed: int = 0, stream: int = 0, step0: int = 0, count: int = 1) -> np.ndarray:
+        """[count] i32: the tokens drawn at steps step0 .. step0+count-1 from one logit row."""
+        x = np.ascontiguousarray(logits, dtype=np.float32)
+        assert x.ndim == 1
+        out = np.empty(count, dtype=np.int32)
+        self._check(self.lib.llm_sample(x, x.size, temperature, top_k, top_p, seed, stream, step0, count, out))
+        return out
+
 
 class KVCache:
     """Owns an llm_kv_cache handle; use as a context manager (or call close())."""
@@ -346,6 +361,20 @@ class Model:
             self.handle, prompt, len(prompt), max_new, stop, len(stop_ids), toks, gaps,
             ctypes.byref(n), ctypes.byref(stopped)))
         return toks[:n.value].tolist(), gaps[:n.value].tolist(), bool(stopped.value)
+
+    def generate_sample(self, prompt, max_new: int, stop_ids=(), temperature: float = 1.0, top_k: int = 0,
+                        top_p: float = 1.0, seed: int = 0, stream: int = 0):
+        """(generated ids, chosen token's probability per step, kept tokens per step, stopped)."""
+        prompt = np.ascontiguousarray(prompt, dtype=np.int32)
+        stop = np.ascontiguousarray(list(stop_ids) or [0], dtype=np.int32)
+        size = max(max_new, 1)
+        toks, probs, kept = np.zeros(size, np.int32), np.zeros(size, np.float64), np.zeros(size, np.int32)
+        n, stopped = _c_int(), _c_int()
+        self.ops._check(self.ops.lib.llm_model_generate_sample(
+            self.handle, prompt, len(prompt), max_new, stop, len(stop_ids), temperature, top_k, top_p,
+            seed, stream, toks, probs, kept, ctypes.byref(n), ctypes.byref(stopped)))
+        k = n.value
+        return toks[:k].tolist(), probs[:k].tolist(), kept[:k].tolist(), bool(stopped.value)
 
     @property
     def cache_length(self) -> int:

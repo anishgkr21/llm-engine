@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 9
+#define LLM_ABI_VERSION 10
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -104,6 +104,14 @@ LLM_API int llm_model_generate_greedy(llm_model* model, const int32_t* prompt, i
                                       int max_new, const int32_t* stop_ids, int n_stop,
                                       int32_t* out_tokens, float* out_gaps, int* n_out,
                                       int* stopped);
+/* Sampled generation (llm::generate_sample): as generate_greedy, with the sampling
+ * settings, seed and stream. Writes each step's token, its filtered probability and the
+ * number of kept tokens (out_tokens, out_probs, out_kept: room for max_new each). */
+LLM_API int llm_model_generate_sample(llm_model* model, const int32_t* prompt, int n_prompt,
+                                      int max_new, const int32_t* stop_ids, int n_stop,
+                                      float temperature, int top_k, double top_p, uint64_t seed,
+                                      uint64_t stream, int32_t* out_tokens, double* out_probs,
+                                      int32_t* out_kept, int* n_out, int* stopped);
 
 /* Tokenizer (llm::Tokenizer over tokenizer.bin, DESIGN.md D16). Decoding only.
  * decode: writes the concatenated bytes of ids[0..n) to buf (no terminating NUL) and
@@ -142,6 +150,12 @@ LLM_API int llm_philox_uniform(uint64_t seed, uint64_t stream, uint64_t step0, i
 LLM_API int llm_apply_temperature(const float* logits, int n, float temperature, float* out);
 LLM_API int llm_filter_logits(const float* logits, int n, float temperature, int top_k, double top_p,
                               int32_t* out_ids, double* out_probs, int* n_kept);
+
+/* Sampler (llm::sample_token, DESIGN.md D18). Filters logits [n] once, then writes
+ * out[i] = the token drawn with Philox draw (seed, stream, step0 + i) for i in [0, count):
+ * exactly what count separate sample_token calls would return. temperature 0: argmax. */
+LLM_API int llm_sample(const float* logits, int n, float temperature, int top_k, double top_p,
+                       uint64_t seed, uint64_t stream, uint64_t step0, int64_t count, int32_t* out);
 
 #ifdef __cplusplus
 }

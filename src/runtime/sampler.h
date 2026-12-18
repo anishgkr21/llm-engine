@@ -16,7 +16,7 @@ float top2_gap(const float* logits, int n);
 
 // Sampling settings (D18). The defaults switch every filter off.
 struct SamplingParams {
-  float temperature = 1.0f;  // > 0 for filter_logits; 0 means greedy in the sampler (9c)
+  float temperature = 1.0f;  // > 0 for filter_logits; 0 means greedy in sample_token
   int top_k = 0;             // keep the k most likely (ties at the cutoff all kept); <= 0: off
   double top_p = 1.0;        // nucleus mass in [0, 1]; 1: off. A double, as HF computes 1 - top_p
 };
@@ -42,5 +42,23 @@ void apply_temperature(const float* logits, int n, float temperature, float* out
 // A token whose scaled logit is -inf has probability 0 and is never kept. Throws on a
 // NaN or +inf scaled logit, if every logit is -inf, or on parameters out of range.
 void filter_logits(const float* logits, int n, const SamplingParams& params, FilteredLogits* out);
+
+// One token from a filtered distribution by inverse CDF: walking the kept tokens in
+// their order (most likely first), the first whose cumulative probability exceeds u.
+// u must be in [0, 1). If rounding leaves u at or above the last cumulative sum, the
+// last token with nonzero probability is chosen, so a zero-probability token never is.
+int32_t sample_filtered(const FilteredLogits& f, double u);
+
+struct Draw {
+  int32_t token;
+  double prob;  // the token's probability after filtering (1 for greedy)
+  int n_kept;   // tokens that survived filtering (1 for greedy)
+};
+
+// The sampler (D18). temperature == 0: greedy, argmax of the raw logits. Otherwise
+// filter_logits, then sample_filtered with u = philox_uniform(seed, stream, step): the
+// draw depends only on the logits and (seed, stream, step), never on earlier calls.
+Draw sample_token(const float* logits, int n, const SamplingParams& params, uint64_t seed,
+                  uint64_t stream, uint64_t step);
 
 }  // namespace llm

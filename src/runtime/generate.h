@@ -1,4 +1,4 @@
-// Autoregressive generation on the CPU model (DESIGN.md D15, D17).
+// Autoregressive generation on the CPU model (DESIGN.md D15, D17, D18).
 //
 // Prefill the prompt in one forward call, then repeatedly: pick the next token from
 // the last logits, report it, and feed it back as a one-token forward call. The
@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "model/cpu_model.h"
+#include "runtime/sampler.h"
 
 namespace llm {
 
@@ -18,9 +19,19 @@ struct GenerateOptions {
   std::vector<int32_t> stop_ids;  // e.g. EOS; a stop token is included in the output
 };
 
+// Sampled generation (D18). Generated token i uses Philox draw (seed, stream, step = i),
+// so the same (seed, stream) reproduces the same output, whatever ran before.
+struct SampleOptions {
+  SamplingParams params;  // temperature 0: greedy
+  uint64_t seed = 0;
+  uint64_t stream = 0;    // e.g. a request id; separates requests that share a seed
+};
+
 struct GenerateResult {
   std::vector<int32_t> tokens;    // generated tokens only (not the prompt)
   std::vector<float> top2_gaps;   // per step: largest minus second-largest logit
+  std::vector<double> probs;      // generate_sample only: chosen token's filtered probability
+  std::vector<int> n_kept;        // generate_sample only: tokens that survived filtering
   bool stopped = false;           // true if a stop token ended generation
 };
 
@@ -29,6 +40,12 @@ struct GenerateResult {
 // on_token, if set, is called with each token as soon as it is chosen.
 GenerateResult generate_greedy(CpuModel& model, const int32_t* prompt, int n_prompt,
                                const GenerateOptions& options,
+                               const std::function<void(int32_t)>& on_token = nullptr);
+
+// Sampled decoding with llm::sample_token. Same contract as generate_greedy; with
+// temperature 0 it returns exactly what generate_greedy does.
+GenerateResult generate_sample(CpuModel& model, const int32_t* prompt, int n_prompt,
+                               const GenerateOptions& options, const SampleOptions& sampling,
                                const std::function<void(int32_t)>& on_token = nullptr);
 
 }  // namespace llm

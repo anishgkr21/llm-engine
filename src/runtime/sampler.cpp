@@ -1,5 +1,7 @@
 #include "runtime/sampler.h"
 
+#include "runtime/philox.h"
+
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -120,6 +122,30 @@ void filter_logits(const float* logits, int n, const SamplingParams& params, Fil
   out->ids.assign(ids.begin(), ids.begin() + keep);
   out->probs.resize(keep);
   for (size_t j = 0; j < keep; ++j) out->probs[j] = e[j] / kept_total;
+}
+
+int32_t sample_filtered(const FilteredLogits& f, double u) {
+  if (f.ids.empty() || f.ids.size() != f.probs.size()) throw std::invalid_argument("sampler: empty distribution");
+  if (!(u >= 0.0 && u < 1.0)) throw std::invalid_argument("sampler: u must be in [0, 1)");
+  double cum = 0.0;
+  size_t last_nonzero = 0;
+  for (size_t j = 0; j < f.ids.size(); ++j) {
+    if (f.probs[j] <= 0.0) continue;
+    cum += f.probs[j];
+    last_nonzero = j;
+    if (u < cum) return f.ids[j];
+  }
+  return f.ids[last_nonzero];  // u >= the rounded total (just below 1)
+}
+
+Draw sample_token(const float* logits, int n, const SamplingParams& params, uint64_t seed,
+                  uint64_t stream, uint64_t step) {
+  if (params.temperature == 0.0f) return {static_cast<int32_t>(argmax(logits, n)), 1.0, 1};
+  FilteredLogits f;
+  filter_logits(logits, n, params, &f);
+  const int32_t tok = sample_filtered(f, philox_uniform(seed, stream, step));
+  const size_t j = static_cast<size_t>(std::find(f.ids.begin(), f.ids.end(), tok) - f.ids.begin());
+  return {tok, f.probs[j], static_cast<int>(f.ids.size())};
 }
 
 }  // namespace llm

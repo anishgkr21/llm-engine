@@ -245,7 +245,41 @@ Settings (T, k, p): (0.6, 50, 0.9) is Llama 3.2's `generate()` default; also (1,
 | Constructed fp32-rounding case | HF removes a token whose exact cumulative sum is 2.43e-09 above the threshold; reason "rounding" | `filter_vs_hf_rounding.txt` |
 | Temperature output bit-identical to HF | every row and setting | all four reports (a mismatch fails the test) |
 
-## 8. Test counts
+## 8. Sampling: sampler and sampled generation
+
+Ours: `llm::sample_token`, `llm::generate_sample`. Our random numbers are not torch's, so the comparison is statistical. Draw frequencies are tested against the distribution HF samples from, by chi-square. A test fails if p < 0.001, a threshold fixed before running. Each test has a negative control that must fail. Measured 2026-12-18 at commit 9c, the commit that adds this section (D18).
+
+Draws vs HF's distribution, 200,000 per case along the step axis (`sample_vs_hf_distribution.txt`; control: the same draws against HF's distribution at 1.1 × T):
+
+| Row | T / k / p | Support | Bins | χ² | p | Draws outside support | Control p |
+|---|---|---|---|---|---|---|---|
+| 10 logits | 1.0 / 0 / 1.0 | 10 | 10 | 6.3 | 0.7055 | 0 | 1.09e-219 |
+| 10 logits | 0.7 / 3 / 1.0 | 3 | 3 | 3.2 | 0.1977 | 0 | 1.80e-53 |
+| 10 logits | 1.0 / 0 / 0.8 | 4 | 4 | 1.6 | 0.6622 | 0 | 1.37e-52 |
+| 10 logits | 0.6 / 50 / 0.9 | 4 | 4 | 2.9 | 0.4100 | 0 | 1.38e-105 |
+| normal, n = 128,256, σ = 2 | 0.6 / 50 / 0.9 | 20 | 20 | 12.2 | 0.8771 | 0 | 0.00e+00 (underflow) |
+| normal, n = 128,256, σ = 2 | 1.0 / 0 / 0.9 | 30,102 | 8,115 | 8114.9 | 0.4952 | 0 | 0.00e+00 (underflow) |
+
+| Result | Value | Source |
+|---|---|---|
+| Stream axis: 20,000 streams, one draw each (seed 3, step 7), 10 logits, 1.0 / 0 / 0.8 | χ² 5.75, p 0.1242, 0 outside | `sample_streams_vs_hf_distribution.txt` |
+| End to end, tiny checkpoint: first two generated tokens over 20,000 seeds vs HF's P(t1)·P(t2 \| t1), 0.9 / 8 / 0.8 | 26 cells, χ² 23.26, p 0.5622, 0 outside; control (t2 ignores t1) p 0.00e+00 | `sample_tiny_joint_vs_hf.txt` |
+| Llama 3.2 1B, milestone prompt, 0.6 / 50 / 0.9, seeds 1–3 (stream 0) + seed 1 stream 1, 32 tokens each: sampled tokens in both our and HF's kept set (teacher-forced logits) | 128 / 128 | `sample_Llama-3.2-1B_short.txt` |
+| Same runs: kept set equal to HF's | 128 / 128 steps | same |
+| Same runs: kept-set size per step | 1 to 14 tokens | same |
+| Same seed rerun gives the same tokens; temperature 0 equals greedy; all 4 runs distinct | yes; yes; yes | same |
+| CLI `--temperature 0.6 --top-k 50 --top-p 0.9 --seed 1` prints the same ids as the C API, and the same text as HF's decode | yes | `test_llama_sampling` |
+| Same tokens at 1 and 8 threads (tiny checkpoint, 50 seeds × 20 tokens) | yes | `test_generate_sample_reproducible` |
+
+Sampled text, as decoded in the report:
+- Seed 1: " Paris. Paris is a city that is known for its grand architecture and rich history. Paris is also the most visited city in the world. Paris is home to"
+- Seed 2: " Paris. It is the most populous city in France. It is also the capital of the French Community of Belgium and the French Community of the Netherlands. It is"
+- Seed 3: " Paris, the largest city in the country. It is the most visited city in the world. The city has a population of about 2 million people. It"
+- Seed 1, stream 1: " Paris. The capital of France is Paris." and then that sentence repeated. From step 10 on, every kept set has a single token. This is the model at these settings, not the sampler (D18).
+
+The seed 2 text is factually wrong ("French Community of Belgium and ... of the Netherlands"). That is the 1B base model's output, not an engine error: each token is in HF's kept set at that step.
+
+## 9. Test counts
 
 | Result | Value | Source | Measured |
 |---|---|---|---|
@@ -259,6 +293,9 @@ Settings (T, k, p): (0.6, 50, 0.9) is Llama 3.2's `generate()` default; also (1,
 | C++ unit tests | 62 run, 0 failed | D18 | 2026-12-18, `64c45ff` |
 | Fast Python suite (`pytest -m "not slow"`) | 130 passed, 70 deselected, in 39.85 s | D18 | 2026-12-18, `64c45ff` |
 | `test_filter_vs_hf_real_logits` (slow) | 1 passed in 259.98 s | D18 | 2026-12-18, `64c45ff` |
+| C++ unit tests | 69 run, 0 failed | D18 | 2026-12-18, commit 9c |
+| Fast Python suite (`pytest -m "not slow"`) | 137 passed, 71 deselected, in 108.77 s | D18 | 2026-12-18, commit 9c |
+| `test_generate.py` + `test_llama_sampling` (slow) | 8 passed, 3 skipped (expected TinyLlama skips), in 379.52 s | D18 | 2026-12-18, commit 9c |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -270,7 +307,7 @@ These timings describe the test suite, not the engine's speed. About 17 minutes 
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
 - **CUDA kernels:** none exist yet, so no GPU accuracy or speed results.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
-- **Sampling:** the random number generator (section 6) and the filter (section 7) are tested. The sampler and sampled generation are not implemented yet (commit 9c, D18). The full Python suite has not been rerun since `a6e3ae6`; of the slow tests, only the new real-logit filter test has run since.
+- **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun since `a6e3ae6`. Since then, the slow tests run were the real-logit filter test, `test_generate.py` and `test_llama_sampling`, not the forward-pass tests; this is expected, since 9a–9c did not change the forward pass.
 - **C++ encoder:** not implemented; prompts are still encoded in Python.
 - **fp16 weights:** planned before benchmarking (D2); their accuracy effect is not measured.
 - **Model quality:** perplexity, and the effect of quantization and sparsity (Phase 5).

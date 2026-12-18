@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "runtime/philox.h"
 #include "runtime/sampler.h"
 #include "test_framework.h"
 
@@ -126,4 +127,57 @@ TEST(filter_rejects_bad_input) {
   CHECK(throws([&] { filter({1.0f}, 1.0f, 0, static_cast<double>(nan)); }));
   CHECK(throws([&] { filter({}, 1.0f, 0, 1.0); }));
   CHECK(filter({7.0f}, 1.0f, 0, 0.5).ids == (Ids{0}));
+}
+
+TEST(sample_filtered_is_inverse_cdf_in_kept_order) {
+  llm::FilteredLogits f;
+  f.ids = {7, 3, 9};
+  f.probs = {0.5, 0.3, 0.2};
+  CHECK(llm::sample_filtered(f, 0.0) == 7);
+  CHECK(llm::sample_filtered(f, 0.4999) == 7);
+  CHECK(llm::sample_filtered(f, 0.5) == 3);
+  CHECK(llm::sample_filtered(f, 0.7999) == 3);
+  CHECK(llm::sample_filtered(f, 0.8) == 9);
+  CHECK(llm::sample_filtered(f, 1.0 - 0x1p-53) == 9);
+  CHECK(throws([&] { llm::sample_filtered(f, 1.0); }));
+  CHECK(throws([&] { llm::sample_filtered(f, -0.1); }));
+  CHECK(throws([&] { llm::sample_filtered(llm::FilteredLogits{}, 0.5); }));
+}
+
+TEST(sample_filtered_never_returns_a_zero_probability_token) {
+  // The rounded total is below u: the last token with nonzero probability is chosen,
+  // not the zero-probability one after it.
+  llm::FilteredLogits f;
+  f.ids = {4, 6, 8};
+  f.probs = {0.6, 0.4 - 1e-12, 0.0};
+  CHECK(llm::sample_filtered(f, 1.0 - 0x1p-53) == 6);
+  CHECK(llm::sample_filtered(f, 0.0) == 4);
+}
+
+TEST(sample_token_is_filter_plus_philox_draw) {
+  const std::vector<float> l = {1.0f, 2.5f, 0.5f, 2.0f, -1.0f, 1.5f};
+  llm::SamplingParams p;
+  p.temperature = 0.8f;
+  p.top_k = 4;
+  p.top_p = 0.95;
+  llm::FilteredLogits f;
+  llm::filter_logits(l.data(), 6, p, &f);
+  int differs_from_first = 0;
+  for (uint64_t step = 0; step < 200; ++step) {
+    const llm::Draw d = llm::sample_token(l.data(), 6, p, 42, 3, step);
+    CHECK(d.token == llm::sample_filtered(f, llm::philox_uniform(42, 3, step)));
+    CHECK(d.n_kept == static_cast<int>(f.ids.size()));
+    for (size_t j = 0; j < f.ids.size(); ++j)
+      if (f.ids[j] == d.token) CHECK(d.prob == f.probs[j]);
+    const llm::Draw again = llm::sample_token(l.data(), 6, p, 42, 3, step);  // no hidden state
+    CHECK(again.token == d.token);
+    differs_from_first += d.token != llm::sample_token(l.data(), 6, p, 42, 3, 0).token;
+  }
+  CHECK(differs_from_first > 0);
+  // Temperature 0 is greedy, whatever the other settings.
+  p.temperature = 0.0f;
+  const llm::Draw g = llm::sample_token(l.data(), 6, p, 42, 3, 0);
+  CHECK(g.token == 1 && g.prob == 1.0 && g.n_kept == 1);
+  p.temperature = -1.0f;
+  CHECK(throws([&] { llm::sample_token(l.data(), 6, p, 0, 0, 0); }));
 }

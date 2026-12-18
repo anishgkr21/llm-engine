@@ -242,6 +242,33 @@ int llm_model_generate_greedy(llm_model* model, const int32_t* prompt, int n_pro
   });
 }
 
+int llm_model_generate_sample(llm_model* model, const int32_t* prompt, int n_prompt, int max_new,
+                              const int32_t* stop_ids, int n_stop, float temperature, int top_k,
+                              double top_p, uint64_t seed, uint64_t stream, int32_t* out_tokens,
+                              double* out_probs, int32_t* out_kept, int* n_out, int* stopped) {
+  return guarded([&] {
+    if (n_stop < 0 || (n_stop > 0 && !stop_ids)) throw std::invalid_argument("generate: bad stop_ids");
+    if (!n_out || !stopped || (max_new > 0 && (!out_tokens || !out_probs || !out_kept))) {
+      throw std::invalid_argument("generate: null output pointer");
+    }
+    llm::GenerateOptions opt;
+    opt.max_new_tokens = max_new;
+    opt.stop_ids.assign(stop_ids, stop_ids + n_stop);
+    llm::SampleOptions so;
+    so.params.temperature = temperature;
+    so.params.top_k = top_k;
+    so.params.top_p = top_p;
+    so.seed = seed;
+    so.stream = stream;
+    const llm::GenerateResult r = llm::generate_sample(model_of(model), prompt, n_prompt, opt, so);
+    std::copy(r.tokens.begin(), r.tokens.end(), out_tokens);
+    std::copy(r.probs.begin(), r.probs.end(), out_probs);
+    std::copy(r.n_kept.begin(), r.n_kept.end(), out_kept);
+    *n_out = static_cast<int>(r.tokens.size());
+    *stopped = r.stopped ? 1 : 0;
+  });
+}
+
 int llm_tokenizer_load(const char* path, llm_tokenizer** out) {
   return guarded([&] {
     if (!out || !path) throw std::invalid_argument("tokenizer: null pointer");
@@ -318,6 +345,26 @@ int llm_filter_logits(const float* logits, int n, float temperature, int top_k, 
     std::copy(f.ids.begin(), f.ids.end(), out_ids);
     std::copy(f.probs.begin(), f.probs.end(), out_probs);
     *n_kept = static_cast<int>(f.ids.size());
+  });
+}
+
+int llm_sample(const float* logits, int n, float temperature, int top_k, double top_p, uint64_t seed,
+               uint64_t stream, uint64_t step0, int64_t count, int32_t* out) {
+  return guarded([&] {
+    if (count < 0 || (count > 0 && !out)) throw std::invalid_argument("sampler: need count >= 0 outputs");
+    if (temperature == 0.0f) {
+      const int32_t tok = llm::argmax(logits, n);
+      std::fill(out, out + count, tok);
+      return;
+    }
+    llm::SamplingParams p;
+    p.temperature = temperature;
+    p.top_k = top_k;
+    p.top_p = top_p;
+    llm::FilteredLogits f;
+    llm::filter_logits(logits, n, p, &f);
+    for (int64_t i = 0; i < count; ++i)
+      out[i] = llm::sample_filtered(f, llm::philox_uniform(seed, stream, step0 + static_cast<uint64_t>(i)));
   });
 }
 

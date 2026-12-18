@@ -294,6 +294,42 @@ Built in three commits: 9a the generator, 9b the filter, 9c the sampler and gene
   - Constructed tie: logits 5 / 4 / 4 / 0…, with top_p set so the cutoff halves the tied pair. Ours keeps token 20 and HF keeps token 30. For this small input torch's sort puts the tie in index order, so HF treats the lower id as *less* likely.
   - Constructed rounding case: top_p set so the fp32 threshold equals HF's cumulative sum for one untied token. HF removes the token; the exact sum is 2.43e-09 above the threshold, so ours keeps it. The report gives the reason as **rounding**. This proves the classifier can produce that reason. In the real rows it never had to.
   - Test suite: 62 C++ tests, 0 failed; fast Python suite 130 passed, 70 deselected, in 39.85 s. `test_filter_vs_hf_real_logits` alone: 1 passed in 259.98 s (it converts and loads both models).
+- **Sampler and sampled generation, commit 9c:**
+  - **Drawing a token:** `llm::sample_filtered` is an inverse CDF over the kept list in its order (most likely first): the first token whose cumulative probability exceeds u. If rounding leaves u at or above the final sum (u is at most 1 − 2⁻⁵³), it picks the last token with nonzero probability, so a token of probability 0 can never be drawn.
+  - **`llm::sample_token`:** temperature 0 means argmax of the raw logits. Otherwise it runs `filter_logits`, then `sample_filtered` with u = `philox_uniform(seed, stream, step)`. It also returns the chosen token's probability and the kept-set size.
+  - **`llm::generate_sample`:** shares the loop with `generate_greedy`; the loop was refactored into one template with a pick function. Generated token i uses draw `step = i` of `stream`, so a request is reproduced by its (seed, stream) alone. `GenerateResult` gains `probs` and `n_kept`, filled only by sampling.
+  - **CLI:** `--temperature` (default 0, greedy, so existing commands behave as before), `--top-k`, `--top-p`, `--seed`. Llama 3.2's own defaults (0.6 / 50 / 0.9) are not applied automatically. The settings are printed to stderr. A signed or malformed `--seed` is rejected: `stoull` would otherwise wrap "-1".
+  - C bridge ABI 10: `llm_sample`, which filters once and then makes `count` draws at consecutive steps, and `llm_model_generate_sample`.
+- **How sampling is tested (`tests/python/test_sample.py`).** Our random numbers are not torch's, so individual draws cannot be compared with HF's. Instead:
+  - **Statistics:** chi-square of our draw frequencies against the distribution HF samples from, `softmax(HF warper chain(logits))`, in fp32. Expected counts below 5 are pooled. As in 9a, a test fails only if p < 0.001, fixed before running. Each test has a negative control that must fail; it would fail even if our draws were exactly right.
+  - **End to end:** the first two generated tokens from a tiny random checkpoint (vocab 24, `lm_head` scaled by 0.2 so the distribution is not one-hot), over 20,000 seeds. They are compared with HF's exact joint distribution P(t1)·P(t2 | t1), each factor from HF's model and HF's warpers. This covers prefill, filter, draw, feeding the token back, decode and the second draw. The control assumes the second token ignores the first.
+  - **Reproducibility:** the same (seed, stream) gives the same tokens across calls, at 1 and 8 threads, and through the C API and the CLI. Different seeds and streams give different outputs.
+  - **Real model:** Llama 3.2 1B on the milestone prompt at its default settings, for seeds 1, 2, 3 on stream 0 and seed 1 on stream 1. Each step's logits are recomputed teacher-forced, in one full forward pass (bit-identical to decode, D13). On those logits, the sampled token must be in both our and HF's kept set, and the reported probability and kept count must equal our filter's. Each kept set is compared with HF's using 9b's rules.
+- **Measured, commit 9c** (reports `build/reports/sample_*.txt`):
+  - Draws vs HF's distribution, 200,000 per case along the step axis:
+
+    | Row | T / k / p | Support | Bins | χ² | p | Control p |
+    |---|---|---|---|---|---|---|
+    | 10 logits | 1.0 / 0 / 1.0 | 10 | 10 | 6.3 | 0.7055 | 1.09e-219 |
+    | 10 logits | 0.7 / 3 / 1.0 | 3 | 3 | 3.2 | 0.1977 | 1.80e-53 |
+    | 10 logits | 1.0 / 0 / 0.8 | 4 | 4 | 1.6 | 0.6622 | 1.37e-52 |
+    | 10 logits | 0.6 / 50 / 0.9 | 4 | 4 | 2.9 | 0.4100 | 1.38e-105 |
+    | normal, n = 128,256, σ = 2 | 0.6 / 50 / 0.9 | 20 | 20 | 12.2 | 0.8771 | 0.00e+00 (underflow) |
+    | normal, n = 128,256, σ = 2 | 1.0 / 0 / 0.9 | 30,102 | 8,115 | 8114.9 | 0.4952 | 0.00e+00 (underflow) |
+
+    No draw fell outside HF's support. Control: the same draws against HF's distribution at 1.1 × T.
+  - Stream axis: 20,000 streams with one draw each (seed 3, step 7), 10 logits at 1.0 / 0 / 0.8: χ² 5.75, p 0.1242.
+  - Tiny checkpoint, first two tokens over 20,000 seeds at 0.9 / 8 / 0.8: 26 joint cells, χ² 23.26, p 0.5622, none outside the support. Control p 0.00e+00 (underflow).
+  - Llama 3.2 1B, "The capital of France is", 0.6 / 50 / 0.9, 32 tokens per run (`sample_Llama-3.2-1B_short.txt`):
+    - All 128 sampled tokens are in both kept sets, and the kept sets equal HF's at **128/128** steps.
+    - Reported probabilities and kept counts equal the filter's.
+    - Rerunning seed 1 gives the same tokens. Temperature 0 equals greedy. All 4 runs are distinct.
+    - The CLI with `--seed 1` prints the same ids, and its text equals the prompt plus HF's decode.
+    - Seed 1: " Paris. Paris is a city that is known for its grand architecture and rich history. Paris is also the most visited city in the world. Paris is home to"
+    - Seed 3: " Paris, the largest city in the country. It is the most visited city in the world. The city has a population of about 2 million people. It"
+    - Seed 1, stream 1 falls into a loop: " The capital of France is Paris." repeated. From step 10 on, every kept set has one token, so the draw no longer matters. This is the base model at T 0.6 with top-p 0.9, not a sampler fault: the probabilities equal the filter's and the kept sets equal HF's at every step.
+  - Kept-set sizes along these runs were 1 to 14 tokens: with Llama's defaults, most steps choose among very few tokens.
+  - Test suite: 69 C++ tests, 0 failed; fast Python suite 137 passed, 71 deselected, in 108.77 s. Slow run of `test_generate.py` plus `test_llama_sampling`: 8 passed, 3 skipped (the expected TinyLlama skips, as in D17), in 379.52 s; `test_llama_sampling` alone took 113.42 s. Greedy generation still matches HF token for token on all 4 cases after the loop refactor.
 
 ### D19. Order of work after the CPU engine
 - **Choice (approved 2026-12-16):** finish sampling (D18), then the rest of Phase 1 (the naive CUDA kernels, each checked against the CPU reference, plus GPU weight upload), then Phase 2.

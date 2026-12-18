@@ -4,13 +4,15 @@
 #include <stdexcept>
 #include <string>
 
-#include "runtime/sampler.h"
-
 namespace llm {
 
-GenerateResult generate_greedy(CpuModel& model, const int32_t* prompt, int n_prompt,
-                               const GenerateOptions& options,
-                               const std::function<void(int32_t)>& on_token) {
+namespace {
+
+// The shared loop. pick(logits, step, result) chooses the token for `step` and may
+// record per-step extras in result; it returns the token.
+template <typename Pick>
+GenerateResult run(CpuModel& model, const int32_t* prompt, int n_prompt, const GenerateOptions& options,
+                   const std::function<void(int32_t)>& on_token, Pick&& pick) {
   const int max_new = options.max_new_tokens;
   if (!prompt || n_prompt < 1) throw std::invalid_argument("generate: need a prompt of >= 1 tokens");
   if (max_new < 0) throw std::invalid_argument("generate: max_new_tokens must be >= 0");
@@ -28,7 +30,7 @@ GenerateResult generate_greedy(CpuModel& model, const int32_t* prompt, int n_pro
   model.reset();
   model.forward(prompt, n_prompt, 0, logits.data(), false);  // prefill: last row only
   for (int step = 0;; ++step) {
-    const int32_t tok = argmax(logits.data(), vocab);
+    const int32_t tok = pick(logits.data(), vocab, step, r);
     r.tokens.push_back(tok);
     r.top2_gaps.push_back(top2_gap(logits.data(), vocab));
     if (on_token) on_token(tok);
@@ -41,6 +43,30 @@ GenerateResult generate_greedy(CpuModel& model, const int32_t* prompt, int n_pro
     model.forward(&tok, 1, n_prompt + step, logits.data(), false);  // decode one token
   }
   return r;
+}
+
+}  // namespace
+
+GenerateResult generate_greedy(CpuModel& model, const int32_t* prompt, int n_prompt,
+                               const GenerateOptions& options,
+                               const std::function<void(int32_t)>& on_token) {
+  return run(model, prompt, n_prompt, options, on_token,
+             [](const float* logits, int vocab, int, GenerateResult&) { return argmax(logits, vocab); });
+}
+
+GenerateResult generate_sample(CpuModel& model, const int32_t* prompt, int n_prompt,
+                               const GenerateOptions& options, const SampleOptions& sampling,
+                               const std::function<void(int32_t)>& on_token) {
+  const SamplingParams& p = sampling.params;
+  if (!(p.temperature >= 0.0f)) throw std::invalid_argument("generate: temperature must be >= 0");
+  return run(model, prompt, n_prompt, options, on_token,
+             [&](const float* logits, int vocab, int step, GenerateResult& r) {
+               const Draw d = sample_token(logits, vocab, p, sampling.seed, sampling.stream,
+                                           static_cast<uint64_t>(step));
+               r.probs.push_back(d.prob);
+               r.n_kept.push_back(d.n_kept);
+               return d.token;
+             });
 }
 
 }  // namespace llm
