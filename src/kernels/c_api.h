@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_ABI_VERSION 8
+#define LLM_ABI_VERSION 9
 LLM_API int llm_abi_version(void);
 
 LLM_API const char* llm_last_error(void);
@@ -132,6 +132,16 @@ LLM_API int llm_get_max_threads(void);
 LLM_API int llm_philox4x64(const uint64_t* counter, const uint64_t* key, uint64_t* out);
 LLM_API int llm_philox_uniform(uint64_t seed, uint64_t stream, uint64_t step0, int64_t n,
                                double* out);
+
+/* Sampling filters (llm::apply_temperature, llm::filter_logits, DESIGN.md D18).
+ * apply_temperature: out[i] = logits[i] / temperature in fp32 (out may equal logits).
+ * filter_logits: temperature, then top-k (top_k <= 0: off), then top-p (top_p == 1: off)
+ *   over logits [n]. Writes the kept tokens, most likely first, to out_ids and their
+ *   probabilities (over the kept set, in double) to out_probs, and their count to
+ *   *n_kept. out_ids and out_probs need room for n. */
+LLM_API int llm_apply_temperature(const float* logits, int n, float temperature, float* out);
+LLM_API int llm_filter_logits(const float* logits, int n, float temperature, int top_k, double top_p,
+                              int32_t* out_ids, double* out_probs, int* n_kept);
 
 #ifdef __cplusplus
 }

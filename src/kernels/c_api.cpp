@@ -13,6 +13,7 @@
 #include "runtime/generate.h"
 #include "runtime/kv_cache.h"
 #include "runtime/philox.h"
+#include "runtime/sampler.h"
 
 struct llm_kv_cache {
   llm::KVCache cache;
@@ -297,6 +298,26 @@ int llm_philox_uniform(uint64_t seed, uint64_t stream, uint64_t step0, int64_t n
     if (n < 0 || (n > 0 && !out)) throw std::invalid_argument("philox: need n >= 0 outputs");
     for (int64_t i = 0; i < n; ++i)
       out[i] = llm::philox_uniform(seed, stream, step0 + static_cast<uint64_t>(i));
+  });
+}
+
+int llm_apply_temperature(const float* logits, int n, float temperature, float* out) {
+  return guarded([&] { llm::apply_temperature(logits, n, temperature, out); });
+}
+
+int llm_filter_logits(const float* logits, int n, float temperature, int top_k, double top_p,
+                      int32_t* out_ids, double* out_probs, int* n_kept) {
+  return guarded([&] {
+    if (!out_ids || !out_probs || !n_kept) throw std::invalid_argument("sampler: null output pointer");
+    llm::SamplingParams p;
+    p.temperature = temperature;
+    p.top_k = top_k;
+    p.top_p = top_p;
+    llm::FilteredLogits f;
+    llm::filter_logits(logits, n, p, &f);
+    std::copy(f.ids.begin(), f.ids.end(), out_ids);
+    std::copy(f.probs.begin(), f.probs.end(), out_probs);
+    *n_kept = static_cast<int>(f.ids.size());
   });
 }
 

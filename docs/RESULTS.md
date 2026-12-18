@@ -227,7 +227,25 @@ KS test against U[0, 1). Fails if p < 0.001, a threshold fixed before running:
 | stream axis, seed 99, step 5 | 20,000 | 6.456e-03 | 0.3734 |
 | negative control: previous 1M draws raised to the power 1.05 (must fail) | 1,000,000 | 1.836e-02 | 0.0000 |
 
-## 7. Test counts
+## 7. Sampling: temperature, top-k and top-p filter
+
+Ours: `llm::filter_logits`. Reference: the warper chain built by HF's own `_get_logits_processor` (D18). Both run on the same fp32 rows. Measured 2026-12-18 at commit 9b, the commit that adds this section (D18).
+
+Settings (T, k, p): (0.6, 50, 0.9) is Llama 3.2's `generate()` default; also (1, 0, 0.9), (1, 0, 0.95), (0.8, 0, 0.5), (1.2, 0, 0.99), (1, 0, 0.999), (0.7, 40, 1).
+
+| Result | Value | Source |
+|---|---|---|
+| HF's chain for Llama 3.2 1B `generate(do_sample=True)` | Temperature(0.6) → TopK(50) → TopP(0.9), checked | D18 |
+| Real logit rows (engine's logits at every prompt position) | 278: Llama 130, TinyLlama 148 | `filter_vs_hf_real.txt` |
+| Real rows × settings with kept set equal to HF | **1,946 / 1,946** | `filter_vs_hf_real.txt` |
+| Real rows × settings with kept set equal to the exact float64 rule | 1,946 / 1,946 | `filter_vs_hf_real.txt` |
+| Closest exact deciding cumulative sum to its threshold, real rows | 2.00e-10 (p = 0.999); 6.46e-05 at Llama's defaults | `filter_vs_hf_real.txt` |
+| Synthetic rows × settings equal to HF | 106 / 112; the 6 others are all ties on the row rounded to 1/8, each explained | `filter_vs_hf_synthetic.txt` |
+| Constructed tie straddling the cutoff | ours keeps token 20 (lower id), HF keeps 30; reason "tie" | `filter_vs_hf_tie.txt` |
+| Constructed fp32-rounding case | HF removes a token whose exact cumulative sum is 2.43e-09 above the threshold; reason "rounding" | `filter_vs_hf_rounding.txt` |
+| Temperature output bit-identical to HF | every row and setting | all four reports (a mismatch fails the test) |
+
+## 8. Test counts
 
 | Result | Value | Source | Measured |
 |---|---|---|---|
@@ -238,6 +256,9 @@ KS test against U[0, 1). Fails if p < 0.001, a threshold fixed before running:
 | Full Python suite (`pytest`) | 183 passed, 3 skipped (expected TinyLlama skips), in 1883.87 s (31 min 23 s) | D17 | 2026-12-16, `a6e3ae6` |
 | C++ unit tests | 54 run, 0 failed | D18 | 2026-12-16, `6a2e83f` |
 | Fast Python suite (`pytest -m "not slow"`) | 125 passed, 69 deselected, in 30.26 s | D18 | 2026-12-16, `6a2e83f` |
+| C++ unit tests | 62 run, 0 failed | D18 | 2026-12-18, commit 9b |
+| Fast Python suite (`pytest -m "not slow"`) | 130 passed, 70 deselected, in 39.85 s | D18 | 2026-12-18, commit 9b |
+| `test_filter_vs_hf_real_logits` (slow) | 1 passed in 259.98 s | D18 | 2026-12-18, commit 9b |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -249,7 +270,7 @@ These timings describe the test suite, not the engine's speed. About 17 minutes 
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
 - **CUDA kernels:** none exist yet, so no GPU accuracy or speed results.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
-- **Sampling:** the random number generator is tested (section 6). Temperature, top-k and top-p filtering and the sampler itself are not implemented yet (commits 9b and 9c, D18). The full Python suite has not been rerun since `a6e3ae6`; `6a2e83f` (commit 9a) added no slow tests.
+- **Sampling:** the random number generator (section 6) and the filter (section 7) are tested. The sampler and sampled generation are not implemented yet (commit 9c, D18). The full Python suite has not been rerun since `a6e3ae6`; of the slow tests, only the new real-logit filter test has run since.
 - **C++ encoder:** not implemented; prompts are still encoded in Python.
 - **fp16 weights:** planned before benchmarking (D2); their accuracy effect is not measured.
 - **Model quality:** perplexity, and the effect of quantization and sparsity (Phase 5).

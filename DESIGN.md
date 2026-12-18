@@ -275,6 +275,25 @@ Built in three commits: 9a the generator, 9b the filter, 9c the sampler and gene
 
     The control shows that at n = 1M, the test rejects a CDF shifted by at most about 0.018.
   - Test suite: 54 C++ tests, 0 failed; fast Python suite 125 passed, 69 deselected, in 30.26 s.
+- **Filter, commit 9b:**
+  - `llm::apply_temperature` and `llm::filter_logits` in `src/runtime/sampler`. The filter returns the kept tokens, most likely first, with their probabilities renormalized over the kept set, in double. Top-k finds the k-th largest value with `nth_element` and sorts only the survivors (a full sort of 128,256 logits happens only when top-k is off).
+  - A token whose scaled logit is −inf has probability 0 and is never kept. A NaN or +inf scaled logit throws (+inf can come from overflow at a tiny temperature: 3e38 / 0.5).
+  - `top_k <= 0` and `top_p == 1` switch the filter off, as in HF, which then leaves the warper out of the chain. HF also leaves out temperature 1.0, and dividing by 1 changes nothing anyway.
+  - Two facts the "bit-identical" claims depend on, checked against torch 2.15 on the CPU before writing the code: `scores / T` is a true fp32 division, not a multiply by `1/T`, which rounds differently (5 temperatures over 128,256 values). `cum <= 1 - top_p` rounds the Python float to fp32 before comparing: `float32(0.1) <= 0.09999999999999998` is true in torch but false in double.
+  - C bridge ABI 9: `llm_apply_temperature`, `llm_filter_logits`.
+- **How the filter is tested (`tests/python/test_filter.py`):** every row is filtered three ways.
+  - Ours, through the C bridge.
+  - HF: the warper list built by HF's own `_get_logits_processor` for `GenerationConfig(do_sample=True, temperature, top_k, top_p)`, on a weightless meta-device model. So the chain and its order come from HF, not from our reading of it. A separate test builds the chain from Llama 3.2's real `generation_config.json` and checks that it is exactly Temperature(0.6), TopK(50), TopP(0.9).
+  - Exact: an independent Python statement of the rule, with float64 probabilities and the deciding cumulative sums near the cutoff recomputed with `math.fsum`.
+  - Ours must equal exact on every row. Temperature must be bit-identical to HF's, and with top-p off the kept set must equal HF's.
+  - Every row where the kept sets differ from HF's goes into a report with its reason. **tie:** a group of equal logits straddles the cutoff, both keep the same number of the group, and ours keeps the lowest ids. **rounding:** HF's fp32 cumulative sum for the token is on the other side of the threshold from the exact sum, and ours is on the exact side. Any other difference fails the test.
+  - Parameter grid: (T, k, p) = (0.6, 50, 0.9) Llama's default, (1, 0, 0.9), (1, 0, 0.95), (0.8, 0, 0.5), (1.2, 0, 0.99), (1, 0, 0.999), (0.7, 40, 1).
+- **Measured, commit 9b** (reports `build/reports/filter_vs_hf_*.txt`):
+  - Real logits: the engine's own logits at every position of the three test prompts, 130 rows for Llama 3.2 1B and 148 for TinyLlama. **All 278 rows × 7 settings = 1,946 kept sets equal HF's**, and ours equal the exact rule on every one. The closest an exact deciding cumulative sum came to its threshold was 2.00e-10 (at p = 0.999). At Llama's default settings it was 6.46e-05.
+  - Synthetic rows (16 rows: normal, Gumbel, 30% −inf, and one rounded to multiples of 1/8 so it is full of exact ties): 106 of 112 row × setting pairs equal HF. The other 6 are all on the rounded row, all **tie** (e.g. at p = 0.9: 593 tokens share the logit 4.875 and both filters keep 178 of them; 125 differ on each side). The rule "both keep the same number, ours the lowest ids" held every time. With top-p off (k = 40), all 16 rows equal HF.
+  - Constructed tie: logits 5 / 4 / 4 / 0…, with top_p set so the cutoff halves the tied pair. Ours keeps token 20 and HF keeps token 30. For this small input torch's sort puts the tie in index order, so HF treats the lower id as *less* likely.
+  - Constructed rounding case: top_p set so the fp32 threshold equals HF's cumulative sum for one untied token. HF removes the token; the exact sum is 2.43e-09 above the threshold, so ours keeps it. The report gives the reason as **rounding**. This proves the classifier can produce that reason. In the real rows it never had to.
+  - Test suite: 62 C++ tests, 0 failed; fast Python suite 130 passed, 70 deselected, in 39.85 s. `test_filter_vs_hf_real_logits` alone: 1 passed in 259.98 s (it converts and loads both models).
 
 ### D19. Order of work after the CPU engine
 - **Choice (approved 2026-12-16):** finish sampling (D18), then the rest of Phase 1 (the naive CUDA kernels, each checked against the CPU reference, plus GPU weight upload), then Phase 2.

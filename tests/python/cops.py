@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
-ABI_VERSION = 8  # must match LLM_ABI_VERSION in c_api.h
+ABI_VERSION = 9  # must match LLM_ABI_VERSION in c_api.h
 LIB_NAMES = ("libllm_ops.dll", "llm_ops.dll", "libllm_ops.so", "libllm_ops.dylib")
 
 _F32 = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
@@ -87,6 +87,10 @@ class Ops:
         lib.llm_philox4x64.argtypes = [_U64, _U64, _U64]
         lib.llm_philox_uniform.argtypes = [_u64, _u64, _u64, ctypes.c_int64,
                                            np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS")]
+        _F64 = np.ctypeslib.ndpointer(dtype=np.float64, flags="C_CONTIGUOUS")
+        lib.llm_apply_temperature.argtypes = [_F32, _c_int, _c_float, _F32]
+        lib.llm_filter_logits.argtypes = [_F32, _c_int, _c_float, _c_int, ctypes.c_double, _I32, _F64,
+                                          ctypes.POINTER(_c_int)]
         for f in (lib.llm_embed, lib.llm_rmsnorm, lib.llm_matmul, lib.llm_silu_mul,
                   lib.llm_rope_inv_freq, lib.llm_rope_cos_sin, lib.llm_rope_apply, lib.llm_attention,
                   lib.llm_kv_cache_create, lib.llm_kv_cache_write, lib.llm_kv_cache_advance,
@@ -97,7 +101,8 @@ class Ops:
                   lib.llm_tokenizer_load, lib.llm_tokenizer_n_tokens, lib.llm_tokenizer_decode,
                   lib.llm_tokenizer_stream_decode,
                   lib.llm_set_num_threads, lib.llm_get_max_threads,
-                  lib.llm_philox4x64, lib.llm_philox_uniform):
+                  lib.llm_philox4x64, lib.llm_philox_uniform,
+                  lib.llm_apply_temperature, lib.llm_filter_logits):
             f.restype = _c_int
         self.lib = lib
         if lib.llm_abi_version() != ABI_VERSION:
@@ -211,6 +216,26 @@ class Ops:
         out = np.empty(n, dtype=np.float64)
         self._check(self.lib.llm_philox_uniform(seed, stream, step0, n, out))
         return out
+
+    def apply_temperature(self, logits: np.ndarray, temperature: float) -> np.ndarray:
+        """[n] f32 -> logits / float32(temperature), as computed in C++."""
+        x = np.ascontiguousarray(logits, dtype=np.float32)
+        assert x.ndim == 1
+        out = np.empty_like(x)
+        self._check(self.lib.llm_apply_temperature(x, x.size, temperature, out))
+        return out
+
+    def filter_logits(self, logits: np.ndarray, temperature: float = 1.0, top_k: int = 0,
+                      top_p: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+        """[n] f32 -> (kept ids most likely first [m] i32, their probabilities [m] f64)."""
+        x = np.ascontiguousarray(logits, dtype=np.float32)
+        assert x.ndim == 1
+        ids = np.empty(x.size, dtype=np.int32)
+        probs = np.empty(x.size, dtype=np.float64)
+        m = _c_int()
+        self._check(self.lib.llm_filter_logits(x, x.size, temperature, top_k, top_p, ids, probs,
+                                               ctypes.byref(m)))
+        return ids[:m.value].copy(), probs[:m.value].copy()
 
 
 class KVCache:
