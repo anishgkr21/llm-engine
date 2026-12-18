@@ -1,12 +1,15 @@
 #include "model/weights.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <ios>
 #include <limits>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace llm {
 

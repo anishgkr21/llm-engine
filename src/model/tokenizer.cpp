@@ -1,8 +1,10 @@
 #include "model/tokenizer.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
+#include <ios>
 #include <iterator>
 #include <stdexcept>
 

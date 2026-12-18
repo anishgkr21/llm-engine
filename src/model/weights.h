@@ -10,10 +10,12 @@
 // All errors (bad file, failed validation) throw std::runtime_error.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "model/config.h"

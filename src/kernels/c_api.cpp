@@ -1,10 +1,12 @@
 #include "kernels/c_api.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "kernels/cpu_ops.h"
 #include "model/cpu_model.h"

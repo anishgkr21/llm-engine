@@ -1,5 +1,6 @@
 // Unit tests for the Philox4x64-10 generator (DESIGN.md D18). The comparison with
 // numpy.random.Philox and the uniformity test are tests/python/test_philox.py.
+#include <array>
 #include <cstdint>
 #include <random>
 #include <set>

@@ -1,5 +1,6 @@
 #include "model/cpu_model.h"
 
+#include <cstddef>
 #include <cstdio>
 #include <stdexcept>
 #include <string>

@@ -13,6 +13,7 @@
 // character until the bytes that finish it arrive. Errors throw std::runtime_error.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>

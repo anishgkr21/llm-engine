@@ -16,6 +16,7 @@
 #include <functional>
 #include <vector>
 
+#include "model/config.h"
 #include "model/weights.h"
 #include "runtime/kv_cache.h"
 

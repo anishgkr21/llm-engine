@@ -1,12 +1,16 @@
 // Unit tests for the greedy sampler and the generation loop (DESIGN.md D17).
 // The milestone comparison with Hugging Face generate() is tests/python/test_generate.py.
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
 
+#include "model/config.h"
 #include "model/cpu_model.h"
+#include "model/weights.h"
 #include "runtime/generate.h"
 #include "runtime/sampler.h"
 #include "test_framework.h"

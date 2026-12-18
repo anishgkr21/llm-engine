@@ -14,10 +14,12 @@
 // e.g. AutoTokenizer.from_pretrained(...).encode("The capital of France is").
 // Generated text streams to stdout as each token is chosen; the generated ids go to
 // stderr at the end. Stops at max-new tokens or at the tokenizer's EOS.
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <vector>
 

@@ -1,6 +1,9 @@
 // Unit tests for temperature, top-k and top-p filtering (DESIGN.md D18). The comparison
 // with Hugging Face's warpers is tests/python/test_filter.py.
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
 #include <limits>
 #include <stdexcept>
 #include <vector>

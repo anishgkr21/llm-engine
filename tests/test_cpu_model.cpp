@@ -1,5 +1,7 @@
 // Unit tests for llm::CpuModel on a tiny random model (DESIGN.md D10, D13).
 // Comparison with Hugging Face is in tests/python/test_forward.py.
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -7,7 +9,9 @@
 #include <vector>
 
 #include "kernels/cpu_ops.h"
+#include "model/config.h"
 #include "model/cpu_model.h"
+#include "model/weights.h"
 #include "test_framework.h"
 
 namespace {

@@ -14,10 +14,13 @@
 // On a load error, prints the message to stderr and exits with code 1.
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <string>
+#include <utility>
 
+#include "model/config.h"
 #include "model/weights.h"
 
 namespace {

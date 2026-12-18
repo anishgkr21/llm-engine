@@ -1,6 +1,7 @@
 // Hand-checkable unit tests for the CPU ops. Comparisons against Hugging Face
 // on random and real data live in tests/python/test_cpu_ops.py.
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>

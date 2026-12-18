@@ -2,7 +2,9 @@
 // Loading real and corrupted files is tested from tests/python/test_loader.py.
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
+#include "model/config.h"
 #include "model/weights.h"
 #include "test_framework.h"
 
