@@ -247,7 +247,7 @@ Settings (T, k, p): (0.6, 50, 0.9) is Llama 3.2's `generate()` default; also (1,
 
 ## 8. Sampling: sampler and sampled generation
 
-Ours: `llm::sample_token`, `llm::generate_sample`. Our random numbers are not torch's, so the comparison is statistical. Draw frequencies are tested against the distribution HF samples from, by chi-square. A test fails if p < 0.001, a threshold fixed before running. Each test has a negative control that must fail. Measured 2026-12-18 at commit 9c, the commit that adds this section (D18).
+Ours: `llm::sample_token`, `llm::generate_sample`. Our random numbers are not torch's, so the comparison is statistical. Draw frequencies are tested against the distribution HF samples from, by chi-square. A test fails if p < 0.001, a threshold fixed before running. Each test has a negative control that must fail. Measured 2026-12-18 at `bd069c2` (commit 9c in D18), the commit that added this section.
 
 Draws vs HF's distribution, 200,000 per case along the step axis (`sample_vs_hf_distribution.txt`; control: the same draws against HF's distribution at 1.1 × T):
 
@@ -293,9 +293,9 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | C++ unit tests | 62 run, 0 failed | D18 | 2026-12-18, `64c45ff` |
 | Fast Python suite (`pytest -m "not slow"`) | 130 passed, 70 deselected, in 39.85 s | D18 | 2026-12-18, `64c45ff` |
 | `test_filter_vs_hf_real_logits` (slow) | 1 passed in 259.98 s | D18 | 2026-12-18, `64c45ff` |
-| C++ unit tests | 69 run, 0 failed | D18 | 2026-12-18, commit 9c |
-| Fast Python suite (`pytest -m "not slow"`) | 137 passed, 71 deselected, in 108.77 s | D18 | 2026-12-18, commit 9c |
-| `test_generate.py` + `test_llama_sampling` (slow) | 8 passed, 3 skipped (expected TinyLlama skips), in 379.52 s | D18 | 2026-12-18, commit 9c |
+| C++ unit tests | 69 run, 0 failed | D18 | 2026-12-18, `bd069c2` |
+| Fast Python suite (`pytest -m "not slow"`) | 137 passed, 71 deselected, in 108.77 s | D18 | 2026-12-18, `bd069c2` |
+| `test_generate.py` + `test_llama_sampling` (slow) | 8 passed, 3 skipped (expected TinyLlama skips), in 379.52 s | D18 | 2026-12-18, `bd069c2` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 

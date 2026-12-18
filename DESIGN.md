@@ -294,7 +294,7 @@ Built in three commits: 9a the generator, 9b the filter, 9c the sampler and gene
   - Constructed tie: logits 5 / 4 / 4 / 0…, with top_p set so the cutoff halves the tied pair. Ours keeps token 20 and HF keeps token 30. For this small input torch's sort puts the tie in index order, so HF treats the lower id as *less* likely.
   - Constructed rounding case: top_p set so the fp32 threshold equals HF's cumulative sum for one untied token. HF removes the token; the exact sum is 2.43e-09 above the threshold, so ours keeps it. The report gives the reason as **rounding**. This proves the classifier can produce that reason. In the real rows it never had to.
   - Test suite: 62 C++ tests, 0 failed; fast Python suite 130 passed, 70 deselected, in 39.85 s. `test_filter_vs_hf_real_logits` alone: 1 passed in 259.98 s (it converts and loads both models).
-- **Sampler and sampled generation, commit 9c:**
+- **Sampler and sampled generation, commit 9c (`bd069c2`):**
   - **Drawing a token:** `llm::sample_filtered` is an inverse CDF over the kept list in its order (most likely first): the first token whose cumulative probability exceeds u. If rounding leaves u at or above the final sum (u is at most 1 − 2⁻⁵³), it picks the last token with nonzero probability, so a token of probability 0 can never be drawn.
   - **`llm::sample_token`:** temperature 0 means argmax of the raw logits. Otherwise it runs `filter_logits`, then `sample_filtered` with u = `philox_uniform(seed, stream, step)`. It also returns the chosen token's probability and the kept-set size.
   - **`llm::generate_sample`:** shares the loop with `generate_greedy`; the loop was refactored into one template with a pick function. Generated token i uses draw `step = i` of `stream`, so a request is reproduced by its (seed, stream) alone. `GenerateResult` gains `probs` and `n_kept`, filled only by sampling.
@@ -305,7 +305,7 @@ Built in three commits: 9a the generator, 9b the filter, 9c the sampler and gene
   - **End to end:** the first two generated tokens from a tiny random checkpoint (vocab 24, `lm_head` scaled by 0.2 so the distribution is not one-hot), over 20,000 seeds. They are compared with HF's exact joint distribution P(t1)·P(t2 | t1), each factor from HF's model and HF's warpers. This covers prefill, filter, draw, feeding the token back, decode and the second draw. The control assumes the second token ignores the first.
   - **Reproducibility:** the same (seed, stream) gives the same tokens across calls, at 1 and 8 threads, and through the C API and the CLI. Different seeds and streams give different outputs.
   - **Real model:** Llama 3.2 1B on the milestone prompt at its default settings, for seeds 1, 2, 3 on stream 0 and seed 1 on stream 1. Each step's logits are recomputed teacher-forced, in one full forward pass (bit-identical to decode, D13). On those logits, the sampled token must be in both our and HF's kept set, and the reported probability and kept count must equal our filter's. Each kept set is compared with HF's using 9b's rules.
-- **Measured, commit 9c** (reports `build/reports/sample_*.txt`):
+- **Measured, commit 9c (`bd069c2`)** (reports `build/reports/sample_*.txt`):
   - Draws vs HF's distribution, 200,000 per case along the step axis:
 
     | Row | T / k / p | Support | Bins | χ² | p | Control p |
