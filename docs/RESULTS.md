@@ -229,7 +229,7 @@ KS test against U[0, 1). Fails if p < 0.001, a threshold fixed before running:
 
 ## 7. Sampling: temperature, top-k and top-p filter
 
-Ours: `llm::filter_logits`. Reference: the warper chain built by HF's own `_get_logits_processor` (D18). Both run on the same fp32 rows. Measured 2026-12-18 at commit 9b, the commit that adds this section (D18).
+Ours: `llm::filter_logits`. Reference: the warper chain built by HF's own `_get_logits_processor` (D18). Both run on the same fp32 rows. Measured 2026-12-18 at `64c45ff` (commit 9b in D18), the commit that added this section.
 
 Settings (T, k, p): (0.6, 50, 0.9) is Llama 3.2's `generate()` default; also (1, 0, 0.9), (1, 0, 0.95), (0.8, 0, 0.5), (1.2, 0, 0.99), (1, 0, 0.999), (0.7, 40, 1).
 
@@ -256,9 +256,9 @@ Settings (T, k, p): (0.6, 50, 0.9) is Llama 3.2's `generate()` default; also (1,
 | Full Python suite (`pytest`) | 183 passed, 3 skipped (expected TinyLlama skips), in 1883.87 s (31 min 23 s) | D17 | 2026-12-16, `a6e3ae6` |
 | C++ unit tests | 54 run, 0 failed | D18 | 2026-12-16, `6a2e83f` |
 | Fast Python suite (`pytest -m "not slow"`) | 125 passed, 69 deselected, in 30.26 s | D18 | 2026-12-16, `6a2e83f` |
-| C++ unit tests | 62 run, 0 failed | D18 | 2026-12-18, commit 9b |
-| Fast Python suite (`pytest -m "not slow"`) | 130 passed, 70 deselected, in 39.85 s | D18 | 2026-12-18, commit 9b |
-| `test_filter_vs_hf_real_logits` (slow) | 1 passed in 259.98 s | D18 | 2026-12-18, commit 9b |
+| C++ unit tests | 62 run, 0 failed | D18 | 2026-12-18, `64c45ff` |
+| Fast Python suite (`pytest -m "not slow"`) | 130 passed, 70 deselected, in 39.85 s | D18 | 2026-12-18, `64c45ff` |
+| `test_filter_vs_hf_real_logits` (slow) | 1 passed in 259.98 s | D18 | 2026-12-18, `64c45ff` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
