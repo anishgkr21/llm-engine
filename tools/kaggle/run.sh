@@ -9,6 +9,8 @@
 #
 # Environment:
 #   HF_TOKEN   Hugging Face token, needed for the gated Llama 3.2 (Kaggle: a Secret).
+#   LLM_PYTHON base interpreter for the venv (default python3; the Kaggle cell passes the
+#              notebook kernel's own Python, which has a working pip).
 #   LLM_WORK   scratch space for the venv, HF cache and pytest temp (default /tmp/llm-work).
 #   LLM_OUT    where the log and reports are copied (default /kaggle/working/llm-engine-out,
 #              which Kaggle keeps as notebook output; ./llm-engine-out elsewhere).
@@ -23,6 +25,8 @@ if [ -z "${LLM_OUT:-}" ]; then
   if [ -d /kaggle/working ]; then LLM_OUT=/kaggle/working/llm-engine-out; else LLM_OUT="$PWD/llm-engine-out"; fi
 fi
 VENV="$WORK/venv"
+PYTHON="${LLM_PYTHON:-python3}"
+PIP_VERSION=26.3.1  # pip inside the venv, pinned like everything else
 export LLM_WORK="$WORK"
 export HF_HOME="${HF_HOME:-$WORK/hf}"
 export PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -34,9 +38,35 @@ step() { echo; echo "=== $(date -u +%H:%M:%S) $*"; }
 
 step "llm-engine $(git -C "$REPO" rev-parse HEAD), mode $MODE"
 
+# A venv with a working pip. Plain `python -m venv` needs ensurepip, which some Python
+# builds lack (Debian/Ubuntu without python3-venv; Kaggle's). Then: create the venv
+# without pip and install pip into it with the base interpreter's own pip
+# (`pip --python`, pip >= 22.3), so no bootstrap script is downloaded.
+make_venv() {
+  if "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+    echo "reusing $VENV"
+    return
+  fi
+  rm -rf "$VENV"  # absent, or left without pip by an earlier failed attempt
+  echo "base interpreter: $(command -v "$PYTHON") ($("$PYTHON" --version 2>&1))"
+  if "$PYTHON" -m venv "$VENV"; then
+    return
+  fi
+  echo "venv with pip failed (no working ensurepip); creating it without pip"
+  rm -rf "$VENV"
+  "$PYTHON" -m venv --without-pip "$VENV"
+  if ! "$PYTHON" -m pip --python "$VENV/bin/python" install -q "pip==$PIP_VERSION"; then
+    echo "error: could not install pip into $VENV with $PYTHON's pip (needs pip >= 22.3)." >&2
+    echo "Set LLM_PYTHON to an interpreter with a working pip." >&2
+    exit 1
+  fi
+}
+
 step "Python venv with the pinned packages ($VENV)"
-[ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
+make_venv
 PY="$VENV/bin/python"
+"$PY" -m pip install -q "pip==$PIP_VERSION"
+"$PY" -m pip --version
 "$PY" -m pip install -q torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
 "$PY" -m pip install -q -r "$REPO/requirements.txt"
 export PATH="$VENV/bin:$PATH"  # cmake and ninja from the venv

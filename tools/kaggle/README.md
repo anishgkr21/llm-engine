@@ -19,15 +19,20 @@ to save GPU quota; **GPU T4** once there is CUDA code.
 One cell (set `COMMIT` to the commit to test):
 
 ```python
-import os
+import os, sys
 from kaggle_secrets import UserSecretsClient
 os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+os.environ["LLM_PYTHON"] = sys.executable  # the kernel's Python: it has a working pip
 COMMIT = "<commit hash>"
 MODE = "full"  # or "fast"
 !rm -rf /tmp/llm-engine && git clone -q https://github.com/anishgkr21/llm-engine.git /tmp/llm-engine
 !git -C /tmp/llm-engine checkout -q {COMMIT}
 !bash /tmp/llm-engine/tools/kaggle/run.sh {MODE}
 ```
+
+The venv is built from `LLM_PYTHON`. If that interpreter has no working `ensurepip` (as
+on Kaggle), `run.sh` creates the venv without pip and installs a pinned pip into it with
+the interpreter's own pip.
 
 The repository and the large files (venv, Hugging Face cache, converted checkpoints) live in
 `/tmp`. Only the log and `reports/` go to `/kaggle/working/llm-engine-out`, which Kaggle keeps.
