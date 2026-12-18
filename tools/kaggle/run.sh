@@ -64,6 +64,13 @@ make_venv() {
 
 step "Python venv with the pinned packages ($VENV)"
 make_venv
+# Kaggle's PYTHONPATH points at its own sitecustomize.py, which imports wrapt; the venv
+# does not have wrapt, so every Python start would print an error. Nothing here uses
+# PYTHONPATH (tests set their paths in conftest.py), so clear it from here on.
+if [ -n "${PYTHONPATH:-}" ]; then
+  echo "PYTHONPATH was '$PYTHONPATH'; unset for the venv"
+  unset PYTHONPATH
+fi
 PY="$VENV/bin/python"
 "$PY" -m pip install -q "pip==$PIP_VERSION"
 "$PY" -m pip --version
