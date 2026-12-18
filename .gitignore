@@ -81,3 +81,5 @@ Testing/
 .cache/
 
 .claude/
+
+session_report.txt
