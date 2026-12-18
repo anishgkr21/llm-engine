@@ -64,13 +64,17 @@ make_venv() {
 
 step "Python venv with the pinned packages ($VENV)"
 make_venv
-# Kaggle's PYTHONPATH points at its own sitecustomize.py, which imports wrapt; the venv
-# does not have wrapt, so every Python start would print an error. Nothing here uses
-# PYTHONPATH (tests set their paths in conftest.py), so clear it from here on.
-if [ -n "${PYTHONPATH:-}" ]; then
-  echo "PYTHONPATH was '$PYTHONPATH'; unset for the venv"
-  unset PYTHONPATH
-fi
+# Kaggle's sitecustomize.py imports wrapt, which the venv does not have, so every Python
+# start printed an error. Clearing PYTHONPATH (94ef485) did not help: the file is found on
+# the base interpreter's own path, which a venv still searches. An empty sitecustomize.py
+# in a directory placed first on PYTHONPATH shadows it. Nothing else here uses PYTHONPATH
+# (tests set their paths in conftest.py). The original's location is logged first.
+echo "PYTHONPATH was '${PYTHONPATH:-}'"
+echo "sitecustomize found at: $(PYTHONPATH= "$VENV/bin/python" -c 'import importlib.util as u; s = u.find_spec("sitecustomize"); print(s.origin if s else None)' 2>/dev/null)"
+SHADOW="$LLM_WORK/no-sitecustomize"
+mkdir -p "$SHADOW"
+: > "$SHADOW/sitecustomize.py"
+export PYTHONPATH="$SHADOW"
 PY="$VENV/bin/python"
 "$PY" -m pip install -q "pip==$PIP_VERSION"
 "$PY" -m pip --version
