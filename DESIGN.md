@@ -336,3 +336,21 @@ Built in three commits: 9a the generator, 9b the filter, 9c the sampler and gene
 - **Choice (approved 2026-12-16):** finish sampling (D18), then the rest of Phase 1 (the naive CUDA kernels, each checked against the CPU reference, plus GPU weight upload), then Phase 2.
 - **Why:** CLAUDE.md's Phase 1 still lists the CUDA kernels, and every Phase 2 measurement (GPU memory, Nsight, bandwidth vs peak, baselines on the same GPU) needs the GPU forward pass. Benchmarking the CPU reference would mean nothing: it accumulates in double on purpose (D11), and D2 says fp32 speed numbers mean nothing anyway.
 - **Constraint:** the dev PC has no NVIDIA GPU (Intel Iris Xe; no `nvidia-smi`, `nvcc`, `nsys` or `ncu`). All CUDA work runs on Kaggle's T4, which needs a Linux build path first.
+
+### D20. Linux build path and the Kaggle workflow
+Approved 2026-12-18, together with the order of work: 10a (Linux CPU build on Kaggle, no CUDA), then 10b (CUDA as an opt-in build with only a device query). Each kernel's design comes up for approval before it is written.
+- **The Linux build needs no new build code.** CMake already has non-MinGW branches for OpenMP and static linking, `c_api.h` already exports symbols on Linux, and the tests already look for Linux file names. 10a proves it on Kaggle rather than writing it.
+- **Notebook as a thin driver.** The notebook clones the public GitHub repo at an exact commit and runs `tools/kaggle/run.sh [fast|full]`, so everything that matters is version-controlled. The script:
+  - creates a venv with the pinned `requirements.txt`, including CPU torch;
+  - writes `build/reports/environment.txt` (`tools/kaggle/env_report.py`);
+  - builds with the venv's CMake and Ninja and runs CTest;
+  - downloads the pinned checkpoints (`tools/kaggle/download_models.py`; in `full` mode every one must download);
+  - runs pytest, and copies the log and reports to `/kaggle/working/llm-engine-out`.
+- **Pinned venv, not Kaggle's preinstalled packages.** The CUDA kernels will be checked against our CPU reference, not against torch on the GPU, and every HF reference number was measured with these exact versions. Phase 2's HF GPU baseline will need a separate pinned setup with a CUDA build of torch. **Tradeoff:** each session spends a few minutes installing packages.
+- **Pinned checkpoint revisions in the tests (commit `3a7a4ee`).** The tests used to load whatever `main` pointed to in the local cache. That matched D1's revisions here only because those were the ones downloaded; a fresh Kaggle cache would get today's `main`. `REAL_MODELS` now records each revision, and every lookup passes it.
+- **Environment report.** Every value is read from the machine at run time, and a missing tool is reported as "not found". It covers: commit, OS, Kaggle run type, CPU, RAM, free disk, compiler, CMake, Ninja, nvcc, GPU (name, driver, memory, compute capability) and package versions. Kaggle's limits (quota, RAM, disk, Python version, whether nvcc exists in CPU sessions) are taken from this report, not assumed.
+- **Large files in `/tmp`.** The venv, the Hugging Face cache, the converted checkpoints and pytest's temporary directory go under `LLM_WORK=/tmp/llm-work`. Only the log and reports are kept as notebook output. Downloaded outputs go in `kaggle_runs/` locally (git-ignored). As before, RESULTS.md quotes report values with the date, commit and machine.
+- **Run 10a in a CPU session.** It contains no CUDA code, so it does not need to spend GPU quota.
+- **Rejected:** WSL2 on the dev PC for local Linux builds (not installed; Kaggle's CPU sessions cover it). The Kaggle CLI for launching runs from the PC: possible later, but it needs an API token on this machine and is not needed yet.
+- **Status:** the scripts pass local checks only: `env_report.py` runs and records every field (fast test), `run.sh` parses (`bash -n`), and `download_models.py` resolves both pinned revisions. They have not run on Kaggle yet; that run is 10a's actual test.
+

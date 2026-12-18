@@ -83,3 +83,7 @@ Testing/
 .claude/
 
 session_report.txt
+
+# Outputs of Kaggle runs, downloaded locally (tools/kaggle/README.md)
+kaggle_runs/
+llm-engine-out/
