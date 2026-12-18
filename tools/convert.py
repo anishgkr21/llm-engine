@@ -81,13 +81,32 @@ def collect_source_tensors(model_dir: Path) -> dict[str, SourceTensor]:
     return tensors
 
 
+def f16_bits_to_f32(h: np.ndarray) -> np.ndarray:
+    """IEEE half -> single from the bit patterns, with integer arithmetic only. Every f16
+    value is exactly representable in f32. NaN payloads, including the signaling bit, are
+    kept as they are, like the bf16 path; numpy's and torch's own conversions can differ
+    from that (and from each other) on NaNs, depending on the CPU (DESIGN.md D20)."""
+    h = h.astype(np.uint32)
+    sign = (h & 0x8000) << 16
+    exp = (h >> 10) & 0x1F
+    man = h & 0x3FF
+    normal = sign | ((exp + 112) << 23) | (man << 13)        # 2^(e-15) -> f32 exponent e - 15 + 127
+    special = sign | np.uint32(0x7F800000) | (man << 13)      # inf, NaN (payload kept)
+    # Subnormal: man * 2^-24 with man in 1..1023. Its top set bit p gives 2^(p-24), so the
+    # f32 exponent field is p + 103 and the bits below the top one become the mantissa.
+    p = sum((man >> k) > 0 for k in range(1, 10)).astype(np.uint32)  # floor(log2(man)), exact
+    subnormal = sign | ((p + 103) << 23) | ((man << (23 - p)) & 0x7FFFFF)
+    out = np.where(exp == 31, special, np.where(exp > 0, normal, np.where(man > 0, subnormal, sign)))
+    return out.astype("<u4").view("<f4")
+
+
 def to_f32(raw: bytes, st_dtype: str) -> np.ndarray:
     """Convert raw little-endian safetensors bytes to f32. Exact for all supported inputs."""
     if st_dtype == "BF16":
         # bf16 is the top 16 bits of an f32: put the bits back and zero the low half.
         return (np.frombuffer(raw, dtype="<u2").astype("<u4") << 16).view("<f4")
     if st_dtype == "F16":
-        return np.frombuffer(raw, dtype="<f2").astype("<f4")
+        return f16_bits_to_f32(np.frombuffer(raw, dtype="<u2"))
     if st_dtype == "F32":
         return np.frombuffer(raw, dtype="<f4")
     raise ConvertError(f"unsupported source dtype {st_dtype}")

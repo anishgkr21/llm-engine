@@ -8,6 +8,7 @@ Reader validation (llmbin.py and the C++ loader) is tested in test_loader.py.
 from __future__ import annotations
 
 import json
+import math
 import os
 import struct
 
@@ -29,10 +30,32 @@ def test_bf16_to_f32_is_exact_including_special_values():
     assert_bitwise_equal(convert.to_f32(raw, "BF16"), t.to(torch.float32).numpy(), "bf16")
 
 
-def test_f16_to_f32_is_exact():
-    t = torch.tensor([0.0, -0.0, 1.0, 65504.0, 6e-8, float("inf"), float("nan")], dtype=torch.float16)
-    raw = t.view(torch.int16).numpy().tobytes()
-    assert_bitwise_equal(convert.to_f32(raw, "F16"), t.to(torch.float32).numpy(), "f16")
+def f16_reference_bits(h: int) -> int:
+    """f32 bits of the f16 pattern h, by value: (-1)^s * (m/1024 + implicit 1) * 2^(e-15),
+    computed exactly in Python's double and packed as f32 (exact: every f16 value fits).
+    Inf and NaN: all-ones exponent with the payload kept, as the converter documents."""
+    sign, exp, man = h >> 15, (h >> 10) & 0x1F, h & 0x3FF
+    if exp == 31:
+        return (sign << 31) | 0x7F800000 | (man << 13)
+    value = math.ldexp(man / 1024 + (1 if exp else 0), max(exp, 1) - 15)
+    return struct.unpack("<I", struct.pack("<f", -value if sign else value))[0]
+
+
+def test_f16_to_f32_is_exact_for_every_bit_pattern():
+    """All 65,536 f16 patterns against an independent by-value reference. Neither side uses
+    numpy's or torch's half conversion: on Kaggle's Linux (2026-12-18) torch's f16 -> f32 and
+    numpy's disagreed on the bits of a NaN, so the old test depended on the CPU."""
+    h = np.arange(1 << 16, dtype=np.uint32)
+    ours = convert.to_f32(h.astype("<u2").tobytes(), "F16").view("<u4")
+    want = np.array([f16_reference_bits(int(x)) for x in h], dtype="<u4")
+    bad = np.flatnonzero(ours != want)
+    assert bad.size == 0, [f"{h[i]:#06x}: {ours[i]:#010x} != {want[i]:#010x}" for i in bad[:5]]
+    # Cross-check where every correct conversion agrees, i.e. everything but NaN: numpy too.
+    finite_or_inf = ((h >> 10) & 0x1F) != 31
+    finite_or_inf |= (h & 0x3FF) == 0
+    lib = h.astype("<u2").view("<f2").astype("<f4").view("<u4")
+    assert np.array_equal(ours[finite_or_inf], lib[finite_or_inf])
+    assert finite_or_inf.sum() == 65536 - 2 * 1023  # every pattern except the 2046 NaNs
 
 
 # ---------------------------------------------------------------- round trip

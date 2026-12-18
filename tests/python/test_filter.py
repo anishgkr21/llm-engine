@@ -147,6 +147,51 @@ class Tally:
         self.failures: list[str] = []
 
 
+def explain_difference(ours: set[int], hf: set[int], s: np.ndarray, exact: "Exact", hf_cum: dict[int, float],
+                       top_p: float) -> tuple[str, list[str]]:
+    """Why HF's kept set differs from ours: ("tie", "rounding", both joined by "+", or
+    "UNEXPLAINED"), and one report line per tie group or token.
+
+    s: the row after temperature and top-k; exact: Exact(s, top_p); hf_cum: HF's fp32
+    cumulative probability by token (hf_cumsum(s), or constructed values in tests)."""
+    p = top_p
+    only_ours, only_hf = sorted(ours - hf), sorted(hf - ours)
+    thr32 = np.float32(1.0 - p)
+    reasons, lines = set(), []
+    # Ties: a group of equal logits that straddles the cutoff in both filters. Explained
+    # if both keep the same number of the group and ours keeps its lowest ids (D18).
+    explained = set()
+    for value in sorted({float(s[t]) for t in only_ours + only_hf}, reverse=True):
+        group = np.flatnonzero(s == np.float32(value))
+        n_ours = sum(int(t) in ours for t in group)
+        n_hf = sum(int(t) in hf for t in group)
+        if n_ours == n_hf and set(int(t) for t in group[:n_ours]) <= ours:
+            d = sum(int(t) in ours and int(t) not in hf for t in group)
+            explained.update(int(t) for t in group)
+            reasons.add("tie")
+            lines.append(f"    tie: {len(group)} tokens have logit {value!r}; both keep {n_ours} of them "
+                         f"(ours: the lowest ids); {d} kept by ours only, e.g. "
+                         f"{[t for t in only_ours if s[t] == value][:3]}, {d} by HF only, e.g. "
+                         f"{[t for t in only_hf if s[t] == value][:3]}")
+    for tok in only_ours + only_hf:
+        if tok in explained:
+            continue
+        side = "kept by ours only" if tok in ours else "kept by HF only"
+        c_exact, c_hf = exact.cum(tok), hf_cum[tok]
+        if ((c_exact > exact.threshold) == (tok in ours)
+              and (np.float32(c_hf) > thr32) == (tok in hf)):
+            reason = "rounding"
+            note = (f"exact cum {c_exact:.10e} vs threshold {exact.threshold:.10e} "
+                    f"(margin {c_exact - exact.threshold:+.2e}); HF fp32 cum {c_hf:.10e} "
+                    f"(error {c_hf - c_exact:+.2e})")
+        else:
+            reason = "UNEXPLAINED"
+            note = f"exact cum {c_exact:.10e}, HF fp32 cum {c_hf:.10e}, threshold {exact.threshold:.10e}"
+        reasons.add(reason)
+        lines.append(f"    token {tok} ({side}): {reason}: {note}")
+    return ("UNEXPLAINED" if "UNEXPLAINED" in reasons else "+".join(sorted(reasons))), lines
+
+
 def compare_row(ops, label: str, row: np.ndarray, params, tally: Tally) -> None:
     T, k, p = params
     tally.rows += 1
@@ -189,42 +234,7 @@ def compare_row(ops, label: str, row: np.ndarray, params, tally: Tally) -> None:
         tally.equal_hf += 1
         return
 
-    only_ours, only_hf = sorted(ours - hf), sorted(hf - ours)
-    hf_cum = hf_cumsum(s)
-    thr32 = np.float32(1.0 - p)
-    reasons, lines = set(), []
-    # Ties: a group of equal logits that straddles the cutoff in both filters. Explained
-    # if both keep the same number of the group and ours keeps its lowest ids (D18).
-    explained = set()
-    for value in sorted({float(s[t]) for t in only_ours + only_hf}, reverse=True):
-        group = np.flatnonzero(s == np.float32(value))
-        n_ours = sum(int(t) in ours for t in group)
-        n_hf = sum(int(t) in hf for t in group)
-        if n_ours == n_hf and set(int(t) for t in group[:n_ours]) <= ours:
-            d = sum(int(t) in ours and int(t) not in hf for t in group)
-            explained.update(int(t) for t in group)
-            reasons.add("tie")
-            lines.append(f"    tie: {len(group)} tokens have logit {value!r}; both keep {n_ours} of them "
-                         f"(ours: the lowest ids); {d} kept by ours only, e.g. "
-                         f"{[t for t in only_ours if s[t] == value][:3]}, {d} by HF only, e.g. "
-                         f"{[t for t in only_hf if s[t] == value][:3]}")
-    for tok in only_ours + only_hf:
-        if tok in explained:
-            continue
-        side = "kept by ours only" if tok in ours else "kept by HF only"
-        c_exact, c_hf = exact.cum(tok), hf_cum[tok]
-        if ((c_exact > exact.threshold) == (tok in ours)
-              and (np.float32(c_hf) > thr32) == (tok in hf)):
-            reason = "rounding"
-            note = (f"exact cum {c_exact:.10e} vs threshold {exact.threshold:.10e} "
-                    f"(margin {c_exact - exact.threshold:+.2e}); HF fp32 cum {c_hf:.10e} "
-                    f"(error {c_hf - c_exact:+.2e})")
-        else:
-            reason = "UNEXPLAINED"
-            note = f"exact cum {c_exact:.10e}, HF fp32 cum {c_hf:.10e}, threshold {exact.threshold:.10e}"
-        reasons.add(reason)
-        lines.append(f"    token {tok} ({side}): {reason}: {note}")
-    reason = "UNEXPLAINED" if "UNEXPLAINED" in reasons else "+".join(sorted(reasons))
+    reason, lines = explain_difference(ours, hf, s, exact, hf_cumsum(s), p)
     tally.by_reason[reason] = tally.by_reason.get(reason, 0) + 1
     tally.details.append(f"{label} T={T} k={k} p={p}: ours {len(ours)} tokens, HF {len(hf)}; {reason}")
     tally.details.extend(lines)
@@ -300,58 +310,163 @@ def test_filter_vs_hf_synthetic(ops):
     run_and_report(ops, "filter_vs_hf_synthetic", synthetic_rows(), PARAMS)
 
 
-def test_filter_vs_hf_tie_at_cutoff(ops):
-    """A tie straddling the top-p cutoff: ours keeps the lower id, HF does not.
-
-    n = 1000: token 10 has logit 5, tokens 20 and 30 have logit 4, the rest 0. top_p is
-    set so the cutoff falls halfway through the tied pair. torch's sort happens to put
-    the tied pair in index order here, so HF treats token 20 as less likely and removes it.
-    """
+def tie_case() -> tuple[np.ndarray, float]:
+    """n = 1000: token 10 has logit 5, tokens 20 and 30 have logit 4, the rest 0, and top_p
+    such that the cutoff falls halfway through the tied pair (exactly one of them is kept)."""
     row = np.zeros(1000, dtype=np.float32)
     row[10], row[20], row[30] = 5.0, 4.0, 4.0
     e = np.exp(row.astype(np.float64))
     pz = e / e.sum()
     rest = 1.0 - pz[10] - 2 * pz[20]
-    top_p = 1.0 - (rest + 1.5 * pz[20])
+    return row, 1.0 - (rest + 1.5 * pz[20])
+
+
+def test_filter_vs_hf_tie_at_cutoff(ops):
+    """A tie straddling the top-p cutoff, against HF itself.
+
+    Ours keeps token 20 (the lower id) on every platform. Which of the pair HF keeps depends
+    on how torch's unstable sort orders the tie on the machine: token 30 on the Windows dev
+    PC, token 20 on Kaggle's Linux (2026-12-18). Either is accepted, and the comparison must
+    pass both ways: equal sets, or a difference explained as a tie. The tie explanation
+    itself is tested without torch in test_explain_difference_tie.
+    """
+    row, top_p = tie_case()
     ours, _ = ops.filter_logits(row, 1.0, 0, top_p)
     assert list(ours) == [10, 20]
     hf = set(np.flatnonzero(np.isfinite(hf_apply(hf_chain(1.0, 0, top_p), row))).tolist())
-    assert hf == {10, 30}
+    assert hf in ({10, 20}, {10, 30}), hf  # token 10 and exactly one of the tied pair
     run_and_report(ops, "filter_vs_hf_tie", {"tie at cutoff, n=1000": row}, [(1.0, 0, top_p)],
                    extra=[f"Constructed case: logits 5 (token 10), 4 (tokens 20, 30), 0 elsewhere; "
-                          f"top_p = {top_p!r}."])
+                          f"top_p = {top_p!r}. HF kept {sorted(hf)} on this machine."])
+
+
+def test_explain_difference_tie():
+    """The tie explanation, without torch: both kept sets HF's sort can produce, and a
+    difference within a tie group that is not a tie (HF keeps both) must not pass as one."""
+    row, top_p = tie_case()
+    exact = Exact(row, top_p)
+    assert exact.kept() == {10, 20}
+    assert explain_difference({10, 20}, {10, 20}, row, exact, {}, top_p) == ("", [])
+    reason, lines = explain_difference({10, 20}, {10, 30}, row, exact, {}, top_p)
+    assert reason == "tie" and "both keep 1 of them" in lines[0], lines
+    # HF keeping both tied tokens, with HF's own cumulative sum for token 30 equal to the exact
+    # one (so on the "remove" side): neither a tie nor rounding.
+    reason, _ = explain_difference({10, 20}, {10, 20, 30}, row, exact, {30: exact.cum(30)}, top_p)
+    assert reason == "UNEXPLAINED"
+
+
+def test_explain_difference_rounding():
+    """The rounding explanation, without torch, with HF's fp32 cumulative sum constructed on
+    each side of the threshold. p = 0.5, 0.3, 0.15, 0.05; token 2's exact cumulative sum
+    (itself and less likely tokens) is about 0.2."""
+    s = np.log(np.array([0.5, 0.3, 0.15, 0.05])).astype(np.float32)
+    c = Exact(s, 0.9).cum(2)
+    up, down = np.float32(np.inf), np.float32(0)
+    # HF below the exact sum: threshold = HF's value, the largest fp32 below c. The exact
+    # rule keeps token 2 (c > threshold); HF removes it (its sum <= threshold).
+    # (float() everywhere: numpy 2 compares an np.float32 with a Python float in float32.)
+    thr = np.nextafter(np.float32(c), down) if float(np.float32(c)) >= c else np.float32(c)
+    top_p = 1.0 - float(thr)
+    assert np.float32(1.0 - top_p) == thr
+    exact = Exact(s, top_p)
+    assert 2 in exact.kept()
+    reason, lines = explain_difference(exact.kept(), exact.kept() - {2}, s, exact, {2: float(thr)}, top_p)
+    assert reason == "rounding" and "token 2 (kept by ours only): rounding" in lines[0], lines
+    # HF above the exact sum: threshold = the smallest fp32 >= c, so the exact rule removes
+    # token 2; HF's sum is one fp32 step above the threshold, so HF keeps it.
+    thr = np.float32(c) if float(np.float32(c)) >= c else np.nextafter(np.float32(c), up)
+    top_p = 1.0 - float(thr)
+    assert np.float32(1.0 - top_p) == thr
+    exact = Exact(s, top_p)
+    assert 2 not in exact.kept()
+    hf_sum = float(np.nextafter(thr, up))
+    reason, lines = explain_difference(exact.kept(), exact.kept() | {2}, s, exact, {2: hf_sum}, top_p)
+    assert reason == "rounding" and "token 2 (kept by HF only): rounding" in lines[0], lines
+    # HF's sum on the same side as the exact one cannot explain a difference.
+    reason, _ = explain_difference(exact.kept(), exact.kept() | {2}, s, exact, {2: float(thr)}, top_p)
+    assert reason == "UNEXPLAINED"
+
+
+def find_rounding_case(row: np.ndarray, ex: "Exact", hf_cum: dict[int, float],
+                       directions=("HF below", "HF above")):
+    """The untied token nearest the 0.9 cutoff for which an fp32 threshold separates HF's
+    cumulative sum from the exact one. Returns (token, threshold, direction) or None.
+
+      HF below: threshold = HF's sum. HF removes the token, the exact rule keeps it.
+      HF above: threshold = the largest fp32 below HF's sum, if that is still >= the exact
+                sum. HF keeps the token, the exact rule removes it.
+
+    Candidates are found with float64 suffix sums, then confirmed with math.fsum."""
+    values, counts = np.unique(row, return_counts=True)
+    tied = set(values[counts > 1].tolist())
+    tail = np.cumsum(ex.p[::-1])[::-1]
+    for j in range(ex.keep, 1, -1):  # from the 0.9 cutoff towards more likely tokens
+        tok = int(ex.order[j - 1])
+        if float(row[tok]) in tied:
+            continue
+        h = np.float32(hf_cum[tok])
+        for direction in directions:
+            thr = h if direction == "HF below" else np.nextafter(h, np.float32(0))
+            t64 = float(thr)  # compare in float64 (numpy 2 would compare np.float32 vs float in float32)
+            separated = (lambda c: c > t64) if direction == "HF below" else (lambda c: c <= t64)
+            if separated(float(tail[j - 1]) + (-1e-12 if direction == "HF below" else 1e-12)) \
+                    and separated(ex.tail_sum(j - 1)):
+                return tok, thr, direction
+    return None
+
+
+def rounding_diagnostic(row: np.ndarray, ex: "Exact", hf_cum: dict[int, float]) -> str:
+    """Why find_rounding_case found nothing: where torch's sums sit relative to the exact ones
+    (untied tokens from the cutoff up), in units of the fp32 spacing at each sum."""
+    values, counts = np.unique(row, return_counts=True)
+    tied = set(values[counts > 1].tolist())
+    tail = np.cumsum(ex.p[::-1])[::-1]
+    ulps = [(float(np.float32(hf_cum[int(t)])) - float(tail[j])) / float(np.spacing(np.float32(tail[j])))
+            for j, t in enumerate(ex.order[:ex.keep]) if float(row[int(t)]) not in tied]
+    u = np.array(ulps)
+    return (f"no token separates HF's fp32 sum from the exact one: {u.size} untied tokens, "
+            f"{(u < 0).sum()} below, {(u == 0).sum()} equal, {(u > 0).sum()} above; "
+            f"gap in fp32 ulps min {u.min():.3f} median {np.median(u):.3f} max {u.max():.3f} "
+            "(HF above needs a gap > 1 ulp)")
 
 
 def test_filter_vs_hf_rounding_at_cutoff(ops):
-    """HF's fp32 cumulative probability on the wrong side of the threshold.
+    """HF's fp32 cumulative probability on the other side of the threshold, against HF itself.
 
-    In a random row, pick the untied token nearest the 0.9 cutoff whose HF cumulative
-    sum (fp32) is below its exact one, and set top_p so the fp32 threshold equals HF's
-    value: HF removes the token (cum <= threshold) and the exact rule keeps it. The
-    report must give "rounding" as the reason.
+    Torch's sums for untied tokens are within ~2.5 fp32 ulps of the exact ones, shifted as a
+    whole per row (softmax's fp32 normalizer; the shift differs by row and platform). On Kaggle's
+    Linux (2026-12-18) row seed=7 sigma=2 had no sum below the exact one, so the old
+    "HF below"-only search failed. The case is now built from either direction, over several
+    fixed rows, and the report must give "rounding" as the reason. Both directions are also
+    tested without torch in test_explain_difference_rounding.
     """
-    rng = np.random.default_rng(7)
-    row = (rng.standard_normal(128256) * 2).astype(np.float32)
-    ex = Exact(row, 0.9)
-    hf_cum = hf_cumsum(row)
-    values, counts = np.unique(row, return_counts=True)
-    tied = set(values[counts > 1].tolist())
-    for j in range(ex.keep, 1, -1):  # from the 0.9 cutoff towards more likely tokens
-        tok = int(ex.order[j - 1])
-        if float(row[tok]) not in tied and hf_cum[tok] < ex.tail_sum(j - 1):
+    # Fixed rows, tried in order; the first with a case is used. Different seeds and scales
+    # put the sums at different places on the fp32 grid, so one platform's rounding bias is
+    # unlikely to hide the difference in all of them.
+    rows = {f"normal n=128256 sigma={sigma} seed={seed}":
+            (np.random.default_rng(seed).standard_normal(128256) * sigma).astype(np.float32)
+            for seed, sigma in [(7, 2), (8, 2), (9, 2), (7, 1), (7, 3)]}
+    misses = []
+    for name, row in rows.items():
+        ex, hf_cum = Exact(row, 0.9), hf_cumsum(row)
+        case = find_rounding_case(row, ex, hf_cum)
+        if case is not None:
             break
+        misses.append(f"{name}: {rounding_diagnostic(row, ex, hf_cum)}")
     else:
-        pytest.fail("no candidate token")
-    top_p = 1.0 - hf_cum[tok]  # exact in double; float32(1 - top_p) == hf_cum[tok]
-    assert float(np.float32(1.0 - top_p)) == hf_cum[tok]
-    ours, _ = ops.filter_logits(row, 1.0, 0, top_p)
+        pytest.fail("\n".join(misses))
+    tok, thr, direction = case
+    top_p = 1.0 - float(thr)  # exact in double, so float32(1 - top_p) == thr
+    assert np.float32(1.0 - top_p) == thr
+    ours = set(ops.filter_logits(row, 1.0, 0, top_p)[0].tolist())
     hf_kept = np.isfinite(hf_apply(hf_chain(1.0, 0, top_p), row))
-    assert tok in set(ours.tolist()) and not hf_kept[tok]
-    run_and_report(ops, "filter_vs_hf_rounding", {"normal n=128256 sigma=2": row}, [(1.0, 0, top_p)],
-                   extra=[f"Constructed case: top_p chosen so the fp32 threshold equals HF's cumulative "
-                          f"sum for token {tok}."])
+    side = "kept by ours only" if direction == "HF below" else "kept by HF only"
+    assert (tok in ours) == (direction == "HF below") and bool(hf_kept[tok]) == (direction == "HF above")
+    run_and_report(ops, "filter_vs_hf_rounding", {name: row}, [(1.0, 0, top_p)],
+                   extra=[f"Constructed case ({direction}): top_p chosen so the fp32 threshold separates "
+                          f"HF's cumulative sum for token {tok} from the exact one."])
     text = (cops.REPO / "build" / "reports" / "filter_vs_hf_rounding.txt").read_text(encoding="utf-8")
-    assert f"token {tok} (kept by ours only): rounding" in text
+    assert f"token {tok} ({side}): rounding" in text
 
 
 def test_filter_errors_reach_python(ops):

@@ -296,8 +296,43 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | C++ unit tests | 69 run, 0 failed | D18 | 2026-12-18, `bd069c2` |
 | Fast Python suite (`pytest -m "not slow"`) | 137 passed, 71 deselected, in 108.77 s | D18 | 2026-12-18, `bd069c2` |
 | `test_generate.py` + `test_llama_sampling` (slow) | 8 passed, 3 skipped (expected TinyLlama skips), in 379.52 s | D18 | 2026-12-18, `bd069c2` |
+| Full Python suite on Linux (Kaggle CPU, section 10) | 206 passed, 3 failed, 3 skipped, in 3169.30 s (52 min 49 s) | D20 | 2026-12-18, `94ef485` |
+| C++ unit tests | 69 run, 0 failed | D20 | 2026-12-18, the commit after `94ef485` |
+| Fast Python suite (`pytest -m "not slow"`) | 143 passed, 71 deselected, in 49.16 s | D20 | 2026-12-18, the commit after `94ef485` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
+
+## 10. Linux: Kaggle CPU session (10a)
+
+Full run of `tools/kaggle/run.sh full` at **`94ef485`**, 2026-12-18 16:08 UTC (D20). Values are from that run's log (`run_20261218T160826Z_full.log`) and reports, kept locally in `kaggle_runs/2026-12-18_94ef485/` (git-ignored).
+
+*Machine (`environment.txt`):* Linux 6.18.55, glibc 2.39; Intel Xeon @ 2.20 GHz, 4 logical CPUs, `OMP_NUM_THREADS` not set; 31.3 GiB RAM; g++ 13.3.0, CMake 4.5.1, Ninja 1.13.2; Python 3.13.18 with the pinned packages (torch 2.15.0+cpu, transformers 5.27.1, numpy 2.5.5); no nvcc, no GPU.
+
+| Result | Value |
+|---|---|
+| Build | 25/25 targets, no errors |
+| C++ unit tests (CTest) | passed |
+| Full Python suite | **206 passed, 3 failed, 3 skipped** (expected TinyLlama skips), 212 collected, in 3169.30 s (52 min 49 s) |
+| Failures | 3 tests that assumed torch rounds identically on every CPU; fixed in the next commit (D20) |
+
+All engine accuracy tests passed. Compared with the Windows reports (sections 3–4):
+
+| Model | Prompt (T) | Checkpoints failing | Worst err/ref, Linux (checkpoint) | Logits err/ref, Linux | Logits err/ref, Windows | Top-1 equal to HF |
+|---|---|---|---|---|---|---|
+| Llama 3.2 1B | short (6) | 0 / 294 | 2.609e-06 (`layer07.gate`) | 4.294e-07 | 4.509e-07 | 6/6 |
+| Llama 3.2 1B | paragraph (92) | 0 / 294 | 2.252e-06 (`layer06.attn_out`) | 6.390e-07 | 1.022e-06 | 92/92 |
+| Llama 3.2 1B | unicode (32) | 0 / 294 | 3.964e-06 (`layer09.attn_out`) | 6.364e-07 | 7.170e-07 | 32/32 |
+| TinyLlama | short (6) | 0 / 402 | 2.841e-06 (`final_norm`) | 7.454e-07 | 6.389e-07 | 6/6 |
+| TinyLlama | paragraph (101) | 0 / 402 | 4.943e-06 (`final_norm`) | 7.670e-07 | 9.728e-07 | 101/101 |
+| TinyLlama | unicode (41) | 0 / 402 | 3.012e-06 (`layer15.attn_out`) | 6.706e-07 | 8.505e-07 | 41/41 |
+
+- **Isolated layers:** 0 failing. Llama worst 1.462e-06 (`layer02.attn_out`), head logits 2.045e-07. TinyLlama worst 1.027e-06 (`layer00.q_rope`), head logits 4.490e-07.
+- **Prefill then decode:** logits bit-identical to the full-prompt run at every position, for both models. err/ref vs HF: Llama 3.266e-07 to 4.359e-07, TinyLlama 4.079e-07 to 6.931e-07.
+- **Greedy generation:** 32/32 tokens equal to HF in all four cases. The token ids are the same as on Windows; only HF's printed top-2 gaps differ, in the 4th decimal.
+- **Sampling:** `sample_vs_hf_distribution`, `sample_streams_vs_hf_distribution`, `sample_tiny_joint_vs_hf`, `sample_Llama-3.2-1B_short`, `philox_uniformity_ks` and `filter_vs_hf_real` have exactly the same content as the Windows reports, apart from line endings.
+- **Filter vs HF, synthetic:** every difference is explained. The tie counts differ from Windows (e.g. 425 vs 442 tokens for logit −0.375) because HF's unstable sort orders tied tokens differently on each platform.
+
+Why the errors differ between platforms: the HF reference itself differs (torch's CPU kernels pick different code paths per CPU); this run does not show whether our own logits are bit-identical across platforms.
 
 ## Not yet measured
 
@@ -307,7 +342,7 @@ These timings describe the test suite, not the engine's speed. About 17 minutes 
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
 - **CUDA kernels:** none exist yet, so no GPU accuracy or speed results.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
-- **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun since `a6e3ae6`. Since then, the slow tests run were the real-logit filter test, `test_generate.py` and `test_llama_sampling`, not the forward-pass tests; this is expected, since 9a–9c did not change the forward pass.
+- **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.
 - **fp16 weights:** planned before benchmarking (D2); their accuracy effect is not measured.
 - **Model quality:** perplexity, and the effect of quantization and sparsity (Phase 5).
