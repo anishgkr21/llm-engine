@@ -207,7 +207,7 @@ Measured 2026-12-16 at `27dbefc` (D16).
 
 ## 6. Sampling: random number generator (Philox4x64-10)
 
-Measured 2026-12-16 at commit 9a, the commit that adds this section (D18). The KS values are from `build/reports/philox_uniformity_ks.txt`, written by the run that verified that commit (not the `a6e3ae6` run above).
+Measured 2026-12-16 at `6a2e83f` (commit 9a in D18), the commit that added this section. The KS values are from `build/reports/philox_uniformity_ks.txt`, written by the run that verified that commit (not the `a6e3ae6` run above).
 
 | Result | Value | Source |
 |---|---|---|
@@ -236,8 +236,8 @@ KS test against U[0, 1). Fails if p < 0.001, a threshold fixed before running:
 | C++ unit tests | 50 run, 0 failed | D17 | 2026-12-16, `a6e3ae6` |
 | Fast Python suite (`pytest -m "not slow"`) | 117 passed, 69 deselected, in 29.33 s | D17 | 2026-12-16, `a6e3ae6` |
 | Full Python suite (`pytest`) | 183 passed, 3 skipped (expected TinyLlama skips), in 1883.87 s (31 min 23 s) | D17 | 2026-12-16, `a6e3ae6` |
-| C++ unit tests | 54 run, 0 failed | D18 | 2026-12-16, commit 9a |
-| Fast Python suite (`pytest -m "not slow"`) | 125 passed, 69 deselected, in 30.26 s | D18 | 2026-12-16, commit 9a |
+| C++ unit tests | 54 run, 0 failed | D18 | 2026-12-16, `6a2e83f` |
+| Fast Python suite (`pytest -m "not slow"`) | 125 passed, 69 deselected, in 30.26 s | D18 | 2026-12-16, `6a2e83f` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -249,7 +249,7 @@ These timings describe the test suite, not the engine's speed. About 17 minutes 
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
 - **CUDA kernels:** none exist yet, so no GPU accuracy or speed results.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
-- **Sampling:** the random number generator is tested (section 6). Temperature, top-k and top-p filtering and the sampler itself are not implemented yet (commits 9b and 9c, D18). The full Python suite has not been rerun since `a6e3ae6`; commit 9a adds no slow tests.
+- **Sampling:** the random number generator is tested (section 6). Temperature, top-k and top-p filtering and the sampler itself are not implemented yet (commits 9b and 9c, D18). The full Python suite has not been rerun since `a6e3ae6`; `6a2e83f` (commit 9a) added no slow tests.
 - **C++ encoder:** not implemented; prompts are still encoded in Python.
 - **fp16 weights:** planned before benchmarking (D2); their accuracy effect is not measured.
 - **Model quality:** perplexity, and the effect of quantization and sparsity (Phase 5).
