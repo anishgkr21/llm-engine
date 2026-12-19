@@ -14,7 +14,7 @@ pinned checkpoints, runs pytest, and copies the log and reports into the noteboo
 ## Each run
 
 Notebook settings: **Internet on**. Accelerator: **None** for CPU-only runs, to save GPU
-quota; **GPU T4 x1** for CUDA runs (`LLM_CUDA` set to `"1"` in the cell below, DESIGN.md D21). With
+quota; **GPU T4** for CUDA runs (the 2026-12-19 session had two T4s; the engine uses device 0) (`LLM_CUDA` set to `"1"` in the cell below, DESIGN.md D21). With
 `LLM_CUDA=1` the script builds with `-DLLM_CUDA=ON`, writes `reports/cuda_device.txt`
 (`llm_device_info`), and runs the CUDA tests; it stops at once if it finds no nvcc.
 

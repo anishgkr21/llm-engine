@@ -299,6 +299,8 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | Full Python suite on Linux (Kaggle CPU, section 10) | 206 passed, 3 failed, 3 skipped, in 3169.30 s (52 min 49 s) | D20 | 2026-12-18, `94ef485` |
 | C++ unit tests | 69 run, 0 failed | D20 | 2026-12-18, the commit after `94ef485` |
 | Fast Python suite (`pytest -m "not slow"`) | 143 passed, 71 deselected, in 49.16 s | D20 | 2026-12-18, the commit after `94ef485` |
+| Fast Python suite (`pytest -m "not slow"`), Windows, no CUDA build | 146 passed, 1 skipped (CUDA test), 71 deselected, in 118.35 s | D21 | 2026-12-19, `2408645` |
+| Fast Python suite on a Kaggle T4, `LLM_CUDA=1` (section 11) | 146 passed, 1 failed, 71 deselected, in 33.80 s | D21 | 2026-12-19, `2408645` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -334,13 +336,45 @@ All engine accuracy tests passed. Compared with the Windows reports (sections 3�
 
 Why the errors differ between platforms: the HF reference itself differs (torch's CPU kernels pick different code paths per CPU); this run does not show whether our own logits are bit-identical across platforms.
 
+## 11. CUDA: Kaggle T4 session (10b)
+
+Run of `tools/kaggle/run.sh fast` with `LLM_CUDA=1` at **`2408645`**, 2026-12-19 15:23–15:26 UTC (D21). **Source: the run's log only.** The session was stopped before its output was downloaded, so `cuda_device.txt` and `cuda_device_vs_nvidia_smi.txt` were lost. The log has `llm_device_info`'s full output, which is quoted below. The comparison report will come from the next GPU run.
+
+*Machine (`environment.txt`, printed in the log):* Linux 6.18.55, glibc 2.39; Intel Xeon @ 2.00 GHz, 4 logical CPUs; 31.3 GiB RAM; g++ 13.3.0, CMake 4.5.1, Ninja 1.13.2; **nvcc 13.0.88** (`/usr/local/cuda/bin/nvcc`, found on PATH); NVIDIA driver 580.178.04 (CUDA 13.0); **two Tesla T4s**; Python 3.13.16 with the pinned packages (torch 2.15.0+cpu).
+
+| Result | Value |
+|---|---|
+| CMake | CUDA compiler NVIDIA 13.0.88 with host compiler GNU 13.3.0; CUDAToolkit 13.0.88; architectures 75 |
+| Build | 32/32 targets, no warnings or errors |
+| C++ unit tests (CTest) | `unit_tests` passed (0.12 s); `cuda_tests` passed (0.74 s) |
+| `llm_device_info` | `result: ok`; launch check (100000 threads, blocks of 256) passed on both devices |
+| Fast Python suite | **146 passed, 1 failed**, 71 deselected (218 collected), in 33.80 s |
+| Failure | `test_device_info_matches_nvidia_smi`: `KeyError` on the peak-bandwidth label, which held a second `": "` that the parser split at. A bug in the test's parsing. Device 0's checks against nvidia-smi (name, compute capability, memory bound, launch check) had passed by then; device 1 was not reached. Fixed in `be3c456` (D21) |
+
+*Device report (`llm_device_info`).* Both devices gave identical values apart from the PCI bus id (`0000:00:04.0` and `0000:00:05.0`):
+
+| Property | Value |
+|---|---|
+| Name, compute capability | Tesla T4, 7.5 |
+| SMs, warp size, max threads per block | 40, 32, 1024 |
+| Total global memory (`cudaDeviceProp`) | 15636037632 bytes (14911.7 MiB) |
+| `cudaMemGetInfo` total / free | 15636037632 bytes (14911.7 MiB) / 15526068224 bytes (14806.8 MiB) |
+| L2 cache | 4194304 bytes (4.0 MiB) |
+| Shared memory: per block, opt-in max per block, per SM | 49152, 65536, 65536 bytes (48, 64, 64 KiB) |
+| Memory clock, bus width | 5001000 kHz, 256 bits |
+| Peak DRAM bandwidth, **computed** (2 × clock × bus width / 8; not measured) | 320.1 GB/s |
+| CUDA driver supports / runtime | 13.0 / 13.0 |
+
+- **Memory, three numbers:** nvidia-smi lists 15360 MiB per board. CUDA's total is 14911.7 MiB, 448.3 MiB less, which is what the driver reserves. `cudaMemGetInfo`'s total equals `totalGlobalMem` exactly. Free memory at query time was 104.9 MiB below the total. That is after this process created its CUDA context; the overhead was not separated from other uses.
+- **Checked on Linux in this run:** every test of the fast suite other than the failing one passed. That includes the three fixed in `fd700ee` (`test_f16_to_f32_is_exact_for_every_bit_pattern`, `test_filter_vs_hf_tie_at_cutoff`, `test_filter_vs_hf_rounding_at_cutoff`) and the new pure-logic tests. The sitecustomize shadow from `0c5b1ac` is covered in D20.
+
 ## Not yet measured
 
 - **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
 - **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
 - **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
-- **CUDA kernels:** none exist yet, so no GPU accuracy or speed results.
+- **CUDA kernels:** only the launch check exists (D21, section 11). No engine kernel yet, so no GPU accuracy or speed results. The T4's peak bandwidth in section 11 is computed from its specs, not measured.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.
