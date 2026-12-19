@@ -301,6 +301,10 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | Fast Python suite (`pytest -m "not slow"`) | 143 passed, 71 deselected, in 49.16 s | D20 | 2026-12-18, the commit after `94ef485` |
 | Fast Python suite (`pytest -m "not slow"`), Windows, no CUDA build | 146 passed, 1 skipped (CUDA test), 71 deselected, in 118.35 s | D21 | 2026-12-19, `2408645` |
 | Fast Python suite on a Kaggle T4, `LLM_CUDA=1` (section 11) | 146 passed, 1 failed, 71 deselected, in 33.80 s | D21 | 2026-12-19, `2408645` |
+| Fast Python suite on Linux (Kaggle CPU, section 12) | 143 passed, 71 deselected, in 48.89 s | D20 | 2026-12-18, `0c5b1ac` |
+| Full Python suite on Linux (Kaggle CPU, section 12) | 211 passed, 3 skipped, 0 failed, in 3017.63 s (50 min 17 s) | D20 | 2026-12-18, `0c5b1ac` |
+| `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 13) | 176 passed, 0 skipped, 71 deselected, in 94.72 s | D22 | 2026-12-19, `fe52e5b` |
+| `run_cuda_tests` under `compute-sanitizer` memcheck (section 13) | 10 run, 0 failed; 0 errors, 0 bytes leaked | D22 | 2026-12-19, `fe52e5b` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -368,13 +372,58 @@ Run of `tools/kaggle/run.sh fast` with `LLM_CUDA=1` at **`2408645`**, 2026-12-19
 - **Memory, three numbers:** nvidia-smi lists 15360 MiB per board. CUDA's total is 14911.7 MiB, 448.3 MiB less, which is what the driver reserves. `cudaMemGetInfo`'s total equals `totalGlobalMem` exactly. Free memory at query time was 104.9 MiB below the total. That is after this process created its CUDA context; the overhead was not separated from other uses.
 - **Checked on Linux in this run:** every test of the fast suite other than the failing one passed. That includes the three fixed in `fd700ee` (`test_f16_to_f32_is_exact_for_every_bit_pattern`, `test_filter_vs_hf_tie_at_cutoff`, `test_filter_vs_hf_rounding_at_cutoff`) and the new pure-logic tests. The sitecustomize shadow from `0c5b1ac` is covered in D20.
 
+## 12. Linux: Kaggle CPU session at `0c5b1ac` (full suite, no failures)
+
+Two runs on 2026-12-18 in the same CPU session, recorded on 2026-12-19: `run.sh fast` at 17:22 UTC and `run.sh full` at 17:26–18:16 UTC, both at **`0c5b1ac`**. Values are from their logs and the full run's reports, in `kaggle_runs/2026-12-18_0c5b1ac/` (git-ignored). This is the commit after D20's three test fixes (`fd700ee`) and the sitecustomize shadow (`0c5b1ac`).
+
+*Machine (`environment.txt`):* the same as section 10. Linux 6.18.55, Intel Xeon @ 2.20 GHz, 4 logical CPUs, 31.3 GiB RAM, g++ 13.3.0, Python 3.13.18, pinned packages; no nvcc, no GPU. Both runs reused the venv already in the session (`reusing /tmp/llm-work/venv`).
+
+| Result | Value |
+|---|---|
+| Build | 25/25 targets; CTest passed |
+| Fast suite | 143 passed, 71 deselected, in 48.89 s |
+| **Full suite** | **211 passed, 3 skipped** (the expected TinyLlama skips), **0 failed**, in 3017.63 s (50 min 17 s). The first full Linux run with no failures |
+
+- **Every report the full run shares with the `94ef485` run (section 10) is byte-identical:** all forward, decode, generation, per-op, RoPE, sampling and filter reports. So the engine's results and the HF references repeat exactly on this machine type.
+- **The three tests rewritten in `fd700ee` pass on Linux,** and the two new reports show what they found:
+  - `filter_vs_hf_tie.txt`: HF kept tokens [10, 20] of the tied pair on this machine, and the kept sets are equal.
+  - `filter_vs_hf_rounding.txt`: the case was found in the "HF above" direction, on the seed 7 row, at token 1777. The exact cumulative sum is 1.0000327730e-01 and HF's fp32 sum is 1.0000330210e-01 (+2.48e-08), against a threshold of 1.0000329465e-01. HF keeps the token, the exact rule removes it, and the report explains it as "rounding".
+- **Sitecustomize:** 0 `wrapt` messages in both logs. Because the venv was reused, no Python started before the shadow, so this does not test the venv-creation path (see section 13).
+
+## 13. CUDA: Kaggle T4 session at `fe52e5b` (11a upload, 11b embedding)
+
+Run of `run.sh fast` with `LLM_CUDA=1` at **`fe52e5b`**, 2026-12-19 15:57–16:00 UTC (D22). Values are from the log (`run_20261219T155705Z_fast.log`) and reports in `kaggle_runs/2026-12-19_fe52e5b/` (git-ignored). *Machine:* as in section 11 (two Tesla T4s, driver 580.178.04, nvcc 13.0.88, g++ 13.3.0, Xeon @ 2.00 GHz, Python 3.13.16). `cuda_device.txt` repeats section 11's device values, with shared memory now in KiB (48.0 / 64.0 / 64.0).
+
+| Result | Value |
+|---|---|
+| Build (first nvcc build of 11a and 11b) | 38/38 targets, no warnings or errors |
+| CTest | `unit_tests` passed (0.12 s); `cuda_tests` passed (0.72 s) |
+| `compute-sanitizer` | found at `/usr/local/cuda/bin/compute-sanitizer` |
+| `run_cuda_tests` under memcheck (`--leak-check full`) | 10 tests, 0 failed; **LEAK SUMMARY: 0 bytes leaked in 0 allocations; ERROR SUMMARY: 0 errors** |
+| pytest, `-m "not slow or cuda"` | **176 passed, 0 failed, 0 skipped**, 71 deselected (247 collected), in 94.72 s |
+| CUDA tests within it | `test_cuda_device.py` 2, `test_cuda_embed.py` 22, `test_gpu_weights.py` 7 (including the run under `compute-sanitizer` and both real models) |
+
+*Weight upload (`gpu_weights_*.txt`).* Plain `cudaMemcpy` from pageable host memory in 64 MiB chunks to device 0. The time covers the copy loop and the final `cudaDeviceSynchronize`. GB = 1e9 bytes.
+
+| Model | Data bytes | Upload time | Rate | Pointers at the right offset | Readback | Embed check (7 ids × 2048) |
+|---|---|---|---|---|---|---|
+| Llama 3.2 1B | 4,943,257,600 | **1.075 s** | **4.60 GB/s** | 147 / 147 | identical | bit-identical to the CPU lookup |
+| TinyLlama 1.1B | 4,400,193,536 | **1.010 s** | **4.35 GB/s** | 201 / 201 | identical | bit-identical to the CPU lookup |
+
+- Each rate is one measurement from one run: a load-time figure, not a benchmark. Device bases were 256-byte aligned for both models. The pointer counts match the models: 1 + 16×9 + 2 for Llama, 1 + 22×9 + 2 for TinyLlama.
+- **Device report vs nvidia-smi, first complete run** (`cuda_device_vs_nvidia_smi.txt`). This is the test that failed on the colon-parser bug at `2408645` (section 11), now passing on GPU with the fix from `be3c456`.
+  - Both devices matched by bus id (`0000:00:04.0`, `0000:00:05.0`): name Tesla T4, compute capability 7.5 by both sources.
+  - Memory: CUDA 14911.7 MiB vs nvidia-smi 15360 MiB.
+  - Memory clock: CUDA 5001000 kHz vs nvidia-smi's maximum of 5001 MHz. The two sources agree on the clock that the computed 320.1 GB/s peak uses.
+- **Sitecustomize:** 1 `wrapt` message, printed while the venv was being created, the same as section 11.
+
 ## Not yet measured
 
 - **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
 - **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
 - **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
-- **CUDA kernels:** only the launch check exists (D21, section 11). No engine kernel yet, so no GPU accuracy or speed results. The T4's peak bandwidth in section 11 is computed from its specs, not measured.
+- **CUDA kernels:** the launch check (D21) and the embedding lookup (D22, bit-identical to the CPU; section 13). No arithmetic kernel yet, and no GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.

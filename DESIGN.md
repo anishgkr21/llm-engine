@@ -368,6 +368,7 @@ Approved 2026-12-18, together with the order of work: 10a (Linux CPU build on Ka
 
 - **Sitecustomize shadow checked on Kaggle (T4 run at `2408645`, 2026-12-19, fast mode):** the `wrapt` error appeared **once**, down from 10 in the `94ef485` full run. It is printed between "creating it without pip" and the shadow being set up, so it comes from a Python started while the venv was being made, before the shadow existed. The log does not show which call. Every Python start after the shadow was quiet. The log also confirms the file's location, `/usr/lib/python3.13/sitecustomize.py`, with `PYTHONPATH` `/kaggle/lib/kagglegym:/kaggle/lib`. The remaining message is harmless and is left as it is.
 - **`fd700ee` checked on Kaggle (same run):** the three rewritten tests and the new pure-logic tests passed on Linux, as did every other test in the fast suite except D21's parser bug (RESULTS section 11).
+- **Correction (recorded 2026-12-19):** the first Kaggle check of `fd700ee` was the CPU session at `0c5b1ac` on 2026-12-18, not the T4 run above. Those runs were not recorded at the time. Fast: 143 passed. **Full: 211 passed, 3 skipped, 0 failed**: the first full Linux run with no failures. Every report shared with the `94ef485` run is byte-identical (RESULTS section 12). Both of its runs reused the session's venv and printed no `wrapt` message, so they do not test the venv-creation path. The T4 runs at `2408645` and `fe52e5b`, which built their venv, each printed one.
 
 ### D21. CUDA as an opt-in build: device query and launch check (10b)
 Approved 2026-12-19, with the launch check. This step proves the CUDA toolchain on Kaggle's T4 before any engine kernel exists. Nothing in the engine changes.
@@ -444,3 +445,8 @@ Approved 2026-12-19, with all four recommendations: embedding as the first kerne
   - The fast suite gives 146 passed and 28 skipped (the CUDA tests), including the CPU embed tests after the `check_embed_tokens` change.
   - `cuda_c_api.cpp`, `gpu_weights_check.cpp` and `test_cuda.cpp` compile against the stub header.
   - `cuda_ops.cu` (the kernel itself) cannot be compiled here even that way. **Nothing in 11a or 11b has been compiled with nvcc or run;** the T4 run is the first.
+- **Status: T4 run at `fe52e5b` (2026-12-19, fast with `LLM_CUDA=1`; RESULTS section 13).**
+  - **Build and tests:** the first nvcc build of 11a and 11b had no warnings. `compute-sanitizer` was found next to nvcc. `run_cuda_tests` under memcheck: 10 tests, 0 errors, 0 bytes leaked. pytest (`not slow or cuda`): **176 passed, 0 failed, 0 skipped**, with every CUDA test running, including `gpu_weights_check` under `compute-sanitizer` and both real models.
+  - **Upload, measured:** Llama 3.2 1B, 4,943,257,600 bytes in **1.075 s (4.60 GB/s)**; TinyLlama, 4,400,193,536 bytes in **1.010 s (4.35 GB/s)**. Every pointer was at the right offset, the readback was identical, and the embedding lookup from the uploaded table was bit-identical to the CPU's.
+  - **What that says about the D7 change:** the plain pageable copy costs about one second per model load, once. This run does not show how much pinned double-buffering would save, because that path was not measured. At this cost it stays deferred.
+  - **The colon-parser fix (`be3c456`) is verified on GPU:** `test_device_info_matches_nvidia_smi` passed for both T4s and wrote its comparison report.
