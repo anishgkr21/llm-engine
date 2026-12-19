@@ -125,6 +125,7 @@ def report() -> list[str]:
         f"ninja: {first_line(run(['ninja', '--version']))}",
         f"nvcc: {nvcc.splitlines()[-1] if nvcc else 'not found'}",
         f"nvcc path: {shutil.which('nvcc') or 'not found'}",
+        f"CUDACXX: {os.environ.get('CUDACXX', 'not set')}",
         f"nvidia-smi driver/CUDA: {first_line(run(['nvidia-smi', '--version']))}",
     ]
     if gpus:

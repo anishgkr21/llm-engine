@@ -13,8 +13,10 @@ pinned checkpoints, runs pytest, and copies the log and reports into the noteboo
 
 ## Each run
 
-Notebook settings: **Internet on**. Accelerator: **None** for CPU-only runs (commit 10a)
-to save GPU quota; **GPU T4** once there is CUDA code.
+Notebook settings: **Internet on**. Accelerator: **None** for CPU-only runs, to save GPU
+quota; **GPU T4 x1** for CUDA runs (`LLM_CUDA` set to `"1"` in the cell below, DESIGN.md D21). With
+`LLM_CUDA=1` the script builds with `-DLLM_CUDA=ON`, writes `reports/cuda_device.txt`
+(`llm_device_info`), and runs the CUDA tests; it stops at once if it finds no nvcc.
 
 One cell (set `COMMIT` to the commit to test):
 
@@ -25,6 +27,7 @@ os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
 os.environ["LLM_PYTHON"] = sys.executable  # the kernel's Python: it has a working pip
 COMMIT = "<commit hash>"
 MODE = "full"  # or "fast"
+os.environ["LLM_CUDA"] = "0"  # "1" for a CUDA run (accelerator: GPU T4)
 !rm -rf /tmp/llm-engine && git clone -q https://github.com/anishgkr21/llm-engine.git /tmp/llm-engine
 !git -C /tmp/llm-engine checkout -q {COMMIT}
 !bash /tmp/llm-engine/tools/kaggle/run.sh {MODE}

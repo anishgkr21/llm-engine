@@ -14,10 +14,16 @@
 #   LLM_WORK   scratch space for the venv, HF cache and pytest temp (default /tmp/llm-work).
 #   LLM_OUT    where the log and reports are copied (default /kaggle/working/llm-engine-out,
 #              which Kaggle keeps as notebook output; ./llm-engine-out elsewhere).
+#   LLM_CUDA   1 to build and test the CUDA code (DESIGN.md D21; needs nvcc 12+ and a GPU),
+#              0 or unset for the CPU-only build. nvcc is taken from CUDACXX if set, else
+#              PATH, else /usr/local/cuda/bin/nvcc; with LLM_CUDA=1 not finding it is an error.
 set -euo pipefail
 
 MODE="${1:-fast}"
 case "$MODE" in fast|full) ;; *) echo "usage: $0 [fast|full]" >&2; exit 2 ;; esac
+LLM_CUDA="${LLM_CUDA:-0}"
+case "$LLM_CUDA" in 0|1) ;; *) echo "error: LLM_CUDA must be 0 or 1, got '$LLM_CUDA'" >&2; exit 2 ;; esac
+export LLM_CUDA  # test_cuda_device.py fails instead of skipping when it is 1
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 WORK="${LLM_WORK:-/tmp/llm-work}"
@@ -36,7 +42,36 @@ exec > >(tee -a "$LOG") 2>&1
 
 step() { echo; echo "=== $(date -u +%H:%M:%S) $*"; }
 
-step "llm-engine $(git -C "$REPO" rev-parse HEAD), mode $MODE"
+step "llm-engine $(git -C "$REPO" rev-parse HEAD), mode $MODE, LLM_CUDA=$LLM_CUDA"
+
+# Checked before the slow setup, so a GPU run without nvcc fails in seconds.
+if [ "$LLM_CUDA" = 1 ]; then
+  step "CUDA compiler"
+  if [ -n "${CUDACXX:-}" ]; then
+    NVCC="$CUDACXX"; FROM="CUDACXX"
+  elif command -v nvcc >/dev/null 2>&1; then
+    NVCC="$(command -v nvcc)"; FROM="PATH"
+  elif [ -x /usr/local/cuda/bin/nvcc ]; then
+    NVCC=/usr/local/cuda/bin/nvcc; FROM="/usr/local/cuda/bin"
+  else
+    echo "error: LLM_CUDA=1 but no nvcc: CUDACXX is unset, nvcc is not on PATH and" \
+         "/usr/local/cuda/bin/nvcc does not exist. Is the notebook's accelerator a GPU?" >&2
+    exit 1
+  fi
+  if [ ! -x "$NVCC" ]; then
+    echo "error: LLM_CUDA=1 but nvcc '$NVCC' (from $FROM) is not an executable file" >&2
+    exit 1
+  fi
+  echo "nvcc: $NVCC (from $FROM)"
+  "$NVCC" --version
+  export CUDACXX="$NVCC"                  # CMake's CUDA compiler
+  export PATH="$(dirname "$NVCC"):$PATH"  # so the environment report finds it too
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi || echo "nvidia-smi failed (exit $?)"
+  else
+    echo "nvidia-smi: not found"
+  fi
+fi
 
 # A venv with a working pip. Plain `python -m venv` needs ensurepip, which some Python
 # builds lack (Debian/Ubuntu without python3-venv; Kaggle's). Then: create the venv
@@ -86,8 +121,15 @@ step "Environment report"
 "$PY" "$REPO/tools/kaggle/env_report.py" --out "$REPO/build/reports/environment.txt"
 
 step "Configure and build (Release)"
-cmake -S "$REPO" -B "$REPO/build" -G Ninja -DCMAKE_BUILD_TYPE=Release
+CUDA_FLAG=OFF
+[ "$LLM_CUDA" = 1 ] && CUDA_FLAG=ON
+cmake -S "$REPO" -B "$REPO/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLM_CUDA="$CUDA_FLAG"
 cmake --build "$REPO/build"
+
+if [ "$LLM_CUDA" = 1 ]; then
+  step "CUDA device report"
+  "$REPO/build/llm_device_info" --out "$REPO/build/reports/cuda_device.txt"
+fi
 
 step "C++ unit tests"
 ctest --test-dir "$REPO/build" --output-on-failure

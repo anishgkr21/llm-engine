@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.18)
 project(llm_engine LANGUAGES CXX)
 
-# CUDA is enabled later, when the first CUDA code lands (DESIGN.md D4, D8).
+# CUDA is opt-in: configure with -DLLM_CUDA=ON (DESIGN.md D21). The default build has no
+# CUDA code and needs no CUDA toolkit, so it also builds on machines without a GPU.
+option(LLM_CUDA "Build the CUDA code (needs nvcc 12 or newer)" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,10 +13,12 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# Warnings for C++ sources only: nvcc does not accept these flags directly. CUDA sources
+# get their own flags in the LLM_CUDA block below.
 if(MSVC)
-  add_compile_options(/W4)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4>)
 else()
-  add_compile_options(-Wall -Wextra -Wpedantic)
+  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
 endif()
 
 # Core engine library. Position-independent so it can be linked into llm_ops.
@@ -86,3 +90,51 @@ endif()
 # Test helper driven by tests/python/test_loader.py.
 add_executable(dump_weights tests/dump_weights.cpp)
 target_link_libraries(dump_weights PRIVATE llm_core)
+
+# ---------------------------------------------------------------------------------------
+# CUDA (DESIGN.md D21). Only with -DLLM_CUDA=ON; asking for it without nvcc is an error,
+# never a silent CPU-only build.
+if(LLM_CUDA)
+  if(MINGW)
+    message(FATAL_ERROR "LLM_CUDA needs nvcc, which on Windows only works with MSVC, not MinGW")
+  endif()
+  # Must be set before enable_language(CUDA), which otherwise picks the compiler's default.
+  # 75 = Turing (T4). Override on the command line for another GPU, e.g.
+  # -DCMAKE_CUDA_ARCHITECTURES=86.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 75)
+  endif()
+  enable_language(CUDA)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.0)
+    message(FATAL_ERROR "LLM_CUDA needs nvcc 12 or newer; found ${CMAKE_CUDA_COMPILER_VERSION} "
+                        "at ${CMAKE_CUDA_COMPILER}")
+  endif()
+  set(CMAKE_CUDA_STANDARD 17)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  set(CMAKE_CUDA_EXTENSIONS OFF)
+  # One copy of the runtime: the shared libcudart, which CUDA::cudart also names.
+  set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+  find_package(CUDAToolkit REQUIRED)
+  message(STATUS "CUDA: nvcc ${CMAKE_CUDA_COMPILER_VERSION}, architectures ${CMAKE_CUDA_ARCHITECTURES}")
+
+  # Recorded in llm_device_info's report. A list's ';' would split the definition.
+  string(REPLACE ";" "," LLM_CUDA_ARCHS_STR "${CMAKE_CUDA_ARCHITECTURES}")
+
+  add_library(llm_cuda STATIC src/runtime/device.cu)
+  target_include_directories(llm_cuda PUBLIC src)
+  target_link_libraries(llm_cuda PUBLIC CUDA::cudart)
+  target_compile_options(llm_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall$<COMMA>-Wextra>)
+  target_compile_definitions(llm_cuda PRIVATE
+    LLM_CUDA_ARCHS="${LLM_CUDA_ARCHS_STR}"
+    LLM_NVCC_VERSION="${CMAKE_CUDA_COMPILER_VERSION}")
+
+  # Device report: properties, peak bandwidth from the specs, and the launch check.
+  add_executable(llm_device_info src/cli/device_info.cpp)
+  target_link_libraries(llm_device_info PRIVATE llm_cuda)
+
+  add_executable(run_cuda_tests tests/test_main.cpp tests/test_cuda.cpp)
+  target_include_directories(run_cuda_tests PRIVATE tests)
+  target_link_libraries(run_cuda_tests PRIVATE llm_cuda)
+  add_test(NAME cuda_tests COMMAND run_cuda_tests)
+endif()
