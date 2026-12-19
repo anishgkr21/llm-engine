@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 2
+#define LLM_CUDA_ABI_VERSION 3
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -33,6 +33,10 @@ LLM_CUDA_API int llm_cuda_embed(const float* table, int vocab, int dim, const in
 /* x, out: [T, dim], w: [dim]. out may equal x: then the kernel runs in place on the
  * device too. */
 LLM_CUDA_API int llm_cuda_rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* out);
+
+/* out[i] = silu(gate[i]) * up[i], n elements. out may equal gate or up: then the kernel
+ * writes into that input's device buffer too. */
+LLM_CUDA_API int llm_cuda_silu_mul(const float* gate, const float* up, int64_t n, float* out);
 
 #ifdef __cplusplus
 }

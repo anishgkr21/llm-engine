@@ -93,4 +93,28 @@ int llm_cuda_rmsnorm(const float* x, const float* w, int T, int dim, float eps, 
   });
 }
 
+int llm_cuda_silu_mul(const float* gate, const float* up, int64_t n, float* out) {
+  return guarded([&] {
+    if (!(n >= 0)) throw std::invalid_argument("silu_mul: need n >= 0");
+    if (!((gate && up && out) || n == 0)) throw std::invalid_argument("silu_mul: null pointer");
+    if (n == 0) return;
+    const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(float);
+    llm::DeviceBuffer d_gate = to_device(gate, bytes);
+    llm::DeviceBuffer d_up = to_device(up, bytes);
+    llm::DeviceBuffer d_out;
+    float* dst;  // out == gate or out == up on the host: write into that buffer on the device
+    if (out == gate) {
+      dst = d_gate.as<float>();
+    } else if (out == up) {
+      dst = d_up.as<float>();
+    } else {
+      d_out = llm::DeviceBuffer(bytes);
+      dst = d_out.as<float>();
+    }
+    llm::cuda::silu_mul(d_gate.as<const float>(), d_up.as<const float>(), n, dst);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(out, dst, bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
 }  // extern "C"

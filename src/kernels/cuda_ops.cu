@@ -20,6 +20,7 @@ void require(bool ok, const std::string& msg) {
 
 constexpr int kEmbedThreads = 256;
 constexpr int kNormThreads = 256;  // a power of two: the tree reduction halves it each step
+constexpr int kElementwiseThreads = 256;
 
 // One block per token. The block's threads copy the row together: thread i copies
 // elements i, i + 256, i + 512, ... Neighbouring threads touch neighbouring addresses,
@@ -65,6 +66,19 @@ __global__ void rmsnorm_kernel(const float* x, const float* w, int dim, float ep
   for (int i = threadIdx.x; i < dim; i += blockDim.x) yr[i] = w[i] * (xr[i] * inv_rms);
 }
 
+// SiLU-multiply: one thread per element, 64-bit index (n reaches T * hidden_dim).
+// Consecutive threads read consecutive elements, so accesses are coalesced. The
+// formula is the CPU op's, in fp32: expf (within 2 ULP without fast-math), one add,
+// a correctly rounded division, one multiply. out may alias gate or up: each element
+// is read and then written by the same thread, so no __restrict__.
+__global__ void silu_mul_kernel(const float* gate, const float* up, int64_t n, float* out) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const float g = gate[i];
+    out[i] = g / (1.0f + expf(-g)) * up[i];
+  }
+}
+
 }  // namespace
 
 void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
@@ -83,6 +97,17 @@ void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* o
   require(x && w && out, "rmsnorm: null pointer");
   if (T == 0) return;
   rmsnorm_kernel<<<T, kNormThreads>>>(x, w, dim, eps, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void silu_mul(const float* gate, const float* up, int64_t n, float* out) {
+  // The same argument checks and messages as llm::cpu::silu_mul.
+  require(n >= 0, "silu_mul: need n >= 0");
+  require((gate && up && out) || n == 0, "silu_mul: null pointer");
+  if (n == 0) return;
+  const int64_t blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  require(blocks <= 2147483647, "silu_mul: n too large for one launch");  // grid x limit 2^31 - 1
+  silu_mul_kernel<<<static_cast<unsigned int>(blocks), kElementwiseThreads>>>(gate, up, n, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -476,3 +476,19 @@ Approved 2026-12-19, with the bound below, before anything was measured.
   - **Real activations (slow + cuda):** every RMSNorm of both models on HF's captured inputs, against the CPU op (the bound) and HF (reported). Reports: `cuda_rmsnorm_real_*`.
   - C++: `cuda_rmsnorm_matches_cpu_within_bound`, out of place and in place, so `compute-sanitizer` checks the kernel's accesses. Also argument errors.
 - **Bridge:** `llm_cuda_rmsnorm` takes host arrays like the CPU op. If `out == x` on the host, the kernel also runs in place on the device. ABI version 2.
+- **SiLU-multiply kernel (12b, `llm::cuda::silu_mul`).** One thread per element, with a 64-bit index (n is T × hidden_dim). Consecutive threads read consecutive elements, so accesses are coalesced. It computes the CPU op's expression in fp32: `g / (1.0f + expf(-g)) * up`. `out` may be `gate` or `up`: each element is read and then written by the same thread. The grid is checked against the 2^31 − 1 block limit. The bridge's `llm_cuda_silu_mul` writes into the matching device buffer when `out` is `gate` or `up` on the host. ABI version 3.
+- **Where SiLU's ULP bound applies.** err/ref ≤ 1e-6 holds on every element. The 4-ULP bound holds in the **ULP domain: |gate| ≤ 20, and gate is 0 or a normal fp32 number.**
+  - **|gate| ≤ 20** was in the approved plan. It is the range where HF's fp32 result was measured within 2 ULP of exact (D13). Below gate ≈ −88, `expf(-g)` overflows and the result is −0 where the exact value is a subnormal: HF's "1572 ULP" case, under 1e-37 in absolute terms.
+  - **"0 or normal" was added on 2026-12-19, before any GPU measurement.** The special-value test was checked on the dev PC with numpy's float32 evaluation of the same expression standing in for the GPU. That check found that for a **subnormal gate**, the fp32 intermediate `g / 2` underflows: half of the smallest subnormal rounds to 0. So the result is ±0, or NaN when `up` is ±inf. The CPU's double intermediate keeps the value (e.g. 2.4e-7 for gate 1e-45, up 3.4e38). HF's fp32 `silu` underflows the same way, so this is a property of fp32 arithmetic, not of the kernel.
+  - **Outside the domain** the tests are stricter: for the special values, whose fp32 results are exactly determined (±0, ±inf, NaN, ±1e-45, ±3.4e38), the GPU must equal the fp32 expression bit for bit, with NaN in the same places.
+  - **What the stand-in showed:** on 200,000 uniform gates in [−20, 20], numpy float32 was at most 3 ULP from the CPU op. That shows the fp32 expression itself fits the bound. It is not a GPU measurement, since CUDA's `expf` is a different implementation.
+- **SiLU-multiply tests (`tests/python/test_cuda_silu_mul.py`).**
+  - **Random inputs against the bound:** the CPU test's gates (normal × 4 plus 0, ±1e-30, ±20, ±88, ±100, −1000), uniform [−20, 20], and n = 1, 257 and 92 × 8192. The report `cuda_silu_mul_random_vs_cpu.txt` gives the max ULP inside and outside the domain, err/ref, and ULP against exact.
+  - **Special values and aliasing:** all 81 pairs of special values, with the checks above. Writing into `gate` or `up` gives the same bits as a separate output. n = 0 works.
+  - **Real activations (slow + cuda):** every layer's `gate`/`up` → `mlp_act` for both models, against the CPU op (the bound) and HF (reported), with the largest |gate| seen. Reports: `cuda_silu_mul_real_*`.
+  - **C++:** `cuda_silu_mul_matches_cpu_within_bound` (n = 1000, gates −20…20, out of place and into gate) and argument errors, under `compute-sanitizer`.
+- **Checked on the dev PC, 12a and 12b:**
+  - The default build passes CTest, and the fast suite passes with the CUDA tests skipping.
+  - The C++ host files compile against the stub header.
+  - The SiLU test logic was checked against the numpy float32 stand-in, as above.
+  - **The kernels have not been compiled with nvcc or run;** the next T4 run is their first.

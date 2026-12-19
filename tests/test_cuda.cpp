@@ -265,3 +265,38 @@ TEST(cuda_rmsnorm_rejects_bad_arguments) {
   CHECK(threw == 3);
   llm::cuda::rmsnorm(&dummy, &dummy, 0, 4, 1e-5f, &dummy);  // T == 0: no launch
 }
+
+// llm::cuda::silu_mul against llm::cpu::silu_mul within the D23 bound (4 ULP for
+// |gate| <= 20), out of place and into gate's buffer. Also runs under compute-sanitizer.
+TEST(cuda_silu_mul_matches_cpu_within_bound) {
+  const int64_t n = 1000;  // not a multiple of 256: the last block is partly used
+  std::vector<float> gate(n), up(n), want(n);
+  for (int64_t i = 0; i < n; ++i) {
+    gate[i] = -20.0f + 40.0f * static_cast<float>(i) / static_cast<float>(n - 1);
+    up[i] = std::cos(0.11f * static_cast<float>(i)) * 2.0f;
+  }
+  llm::cpu::silu_mul(gate.data(), up.data(), n, want.data());
+  try {
+    llm::DeviceBuffer d_gate = upload(gate), d_up = upload(up), d_out(n * sizeof(float));
+    llm::cuda::silu_mul(d_gate.as<const float>(), d_up.as<const float>(), n, d_out.as<float>());
+    const std::vector<float> got = download<float>(d_out);
+    int64_t worst = 0;
+    for (int64_t i = 0; i < n; ++i) worst = std::max(worst, ulp_distance(got[i], want[i]));
+    CHECK(worst <= 4);
+    llm::cuda::silu_mul(d_gate.as<const float>(), d_up.as<const float>(), n, d_gate.as<float>());  // into gate
+    const std::vector<float> in_place = download<float>(d_gate);
+    CHECK(std::memcmp(in_place.data(), got.data(), got.size() * sizeof(float)) == 0);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+    CHECK(false);
+  }
+}
+
+TEST(cuda_silu_mul_rejects_bad_arguments) {
+  float dummy = 0;
+  int threw = 0;
+  try { llm::cuda::silu_mul(&dummy, &dummy, -1, &dummy); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::silu_mul(nullptr, &dummy, 4, &dummy); } catch (const std::invalid_argument&) { ++threw; }
+  CHECK(threw == 2);
+  llm::cuda::silu_mul(nullptr, nullptr, 0, nullptr);  // n == 0: nothing to do, no launch
+}

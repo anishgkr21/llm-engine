@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 2  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 3  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -62,6 +62,7 @@ class CudaOps:
         lib.llm_cuda_last_error.argtypes, lib.llm_cuda_last_error.restype = [], ctypes.c_char_p
         lib.llm_cuda_embed.argtypes = [_F32, _c_int, _c_int, _I32, _c_int, _F32]
         lib.llm_cuda_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
+        lib.llm_cuda_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
         if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
             raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
         self.lib = lib
@@ -86,6 +87,18 @@ class CudaOps:
         assert x.ndim == 2 and w.shape == (x.shape[1],), (x.shape, w.shape)
         out = x if inplace else np.empty_like(x)
         self._check(self.lib.llm_cuda_rmsnorm(x, w, x.shape[0], x.shape[1], eps, out))
+        return out
+
+    def silu_mul(self, gate: np.ndarray, up: np.ndarray, into: str | None = None) -> np.ndarray:
+        """silu(gate) * up, elementwise, any shape. into="gate" or "up" passes that array
+        as out, so the kernel writes into the matching device buffer."""
+        gate = np.ascontiguousarray(gate, dtype=np.float32)
+        up = np.ascontiguousarray(up, dtype=np.float32)
+        assert gate.shape == up.shape
+        out = {"gate": gate, "up": up, None: None}[into]
+        if out is None:
+            out = np.empty_like(gate)
+        self._check(self.lib.llm_cuda_silu_mul(gate, up, gate.size, out))
         return out
 
 

@@ -32,4 +32,10 @@ void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T,
 // fixed summation order gives the same bits on every run.
 void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* out);
 
+// SwiGLU's elementwise part, in fp32: out[i] = gate[i] / (1 + exp(-gate[i])) * up[i]
+// (silu(gate) * up), n elements. out may equal gate or up. For gate below about -88,
+// expf(-gate) overflows to inf and the result is -0 (times up), where the exact value
+// is a tiny subnormal: an absolute error below 1e-37 (D23).
+void silu_mul(const float* gate, const float* up, int64_t n, float* out);
+
 }  // namespace llm::cuda
