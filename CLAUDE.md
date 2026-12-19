@@ -14,7 +14,7 @@ Research question this project answers: why didn't unstructured pruning speed up
 - Keep a running `DESIGN.md` with every major decision and the tradeoff behind it.
 
 ## Tech
-- C++17, CUDA 12, CMake
+- C++17, CUDA 12 or newer, CMake
 - Python 3 only for: weight conversion, reference tests, benchmarks, plots
 - Target GPUs: Kaggle T4 for dev; one rented GPU (record exact model) for final benchmarks
 - Weights: safetensors from Hugging Face, converted to a simple binary format by `tools/convert.py`
