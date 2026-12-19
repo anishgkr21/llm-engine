@@ -98,6 +98,11 @@ def max_errors(actual: np.ndarray, ref: np.ndarray) -> tuple[float, float, float
 
 REPORTS_DIR = Path(__file__).resolve().parents[2] / "build" / "reports"
 
+# A fp32 CUDA kernel vs its CPU op (which sums in double, D11): approved bound (D23).
+# HF's own fp32 RMSNorm is up to 3 ULP from exact (RESULTS section 2).
+GPU_MAX_ULP = 4
+GPU_MAX_REL = 1e-6
+
 
 def write_report(name: str, header: str, rows: list[str]) -> Path:
     """Print an error table and save it to build/reports/<name>.txt (DESIGN.md D13)."""

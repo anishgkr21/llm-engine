@@ -3,6 +3,8 @@
 // asking for the CUDA build means asking for these to run.
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +25,33 @@
 namespace {
 
 bool contains(const std::string& s, const char* part) { return s.find(part) != std::string::npos; }
+
+// Distance between two floats in units in the last place (0 = same bits; +0 and -0 are
+// both 0), as tests/python/helpers.py ulp_diff.
+int64_t ulp_distance(float a, float b) {
+  auto ordered = [](float f) {
+    int32_t i;
+    std::memcpy(&i, &f, sizeof i);
+    return i < 0 ? -static_cast<int64_t>(i & 0x7FFFFFFF) : static_cast<int64_t>(i);
+  };
+  const int64_t d = ordered(a) - ordered(b);
+  return d < 0 ? -d : d;
+}
+
+// Copies host data to a new device buffer.
+template <typename T>
+llm::DeviceBuffer upload(const std::vector<T>& v) {
+  llm::DeviceBuffer buf(v.size() * sizeof(T));
+  CUDA_CHECK(cudaMemcpy(buf.get(), v.data(), buf.size(), cudaMemcpyHostToDevice));
+  return buf;
+}
+
+template <typename T>
+std::vector<T> download(const llm::DeviceBuffer& buf) {
+  std::vector<T> v(buf.size() / sizeof(T));
+  CUDA_CHECK(cudaMemcpy(v.data(), buf.get(), buf.size(), cudaMemcpyDeviceToHost));
+  return v;
+}
 
 }  // namespace
 
@@ -200,4 +229,39 @@ TEST(cuda_embed_rejects_bad_arguments) {
   CHECK(threw == 3);
   float dummy = 0;
   llm::cuda::embed(&dummy, 4, 4, nullptr, 0, &dummy);  // T == 0: nothing to do, no launch
+}
+
+// llm::cuda::rmsnorm against llm::cpu::rmsnorm within the D23 bound (4 ULP), out of
+// place and in place on the device. Small, so it also runs under compute-sanitizer.
+TEST(cuda_rmsnorm_matches_cpu_within_bound) {
+  const int T = 3, dim = 257;  // 257: one element into a second 256-thread pass
+  std::vector<float> x(static_cast<std::size_t>(T) * dim), w(dim);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37f * static_cast<float>(i)) * 3.0f;
+  for (int i = 0; i < dim; ++i) w[i] = 0.5f + 0.01f * static_cast<float>(i);
+  std::vector<float> want(x.size());
+  llm::cpu::rmsnorm(x.data(), w.data(), T, dim, 1e-5f, want.data());
+  try {
+    llm::DeviceBuffer d_x = upload(x), d_w = upload(w), d_out(x.size() * sizeof(float));
+    llm::cuda::rmsnorm(d_x.as<const float>(), d_w.as<const float>(), T, dim, 1e-5f, d_out.as<float>());
+    const std::vector<float> got = download<float>(d_out);
+    int64_t worst = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) worst = std::max(worst, ulp_distance(got[i], want[i]));
+    CHECK(worst <= 4);
+    llm::cuda::rmsnorm(d_x.as<const float>(), d_w.as<const float>(), T, dim, 1e-5f, d_x.as<float>());  // in place
+    const std::vector<float> in_place = download<float>(d_x);
+    CHECK(std::memcmp(in_place.data(), got.data(), got.size() * sizeof(float)) == 0);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+    CHECK(false);
+  }
+}
+
+TEST(cuda_rmsnorm_rejects_bad_arguments) {
+  float dummy = 0;
+  int threw = 0;
+  try { llm::cuda::rmsnorm(&dummy, &dummy, 1, 0, 1e-5f, &dummy); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::rmsnorm(&dummy, &dummy, 1, 4, -1.0f, &dummy); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::rmsnorm(nullptr, &dummy, 1, 4, 1e-5f, &dummy); } catch (const std::invalid_argument&) { ++threw; }
+  CHECK(threw == 3);
+  llm::cuda::rmsnorm(&dummy, &dummy, 0, 4, 1e-5f, &dummy);  // T == 0: no launch
 }

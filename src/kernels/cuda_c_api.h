@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 1
+#define LLM_CUDA_ABI_VERSION 2
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -29,6 +29,10 @@ LLM_CUDA_API const char* llm_cuda_last_error(void);
  * with the CPU op's message, before anything is copied. */
 LLM_CUDA_API int llm_cuda_embed(const float* table, int vocab, int dim, const int32_t* tokens, int T,
                                 float* out);
+
+/* x, out: [T, dim], w: [dim]. out may equal x: then the kernel runs in place on the
+ * device too. */
+LLM_CUDA_API int llm_cuda_rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* out);
 
 #ifdef __cplusplus
 }

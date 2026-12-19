@@ -72,4 +72,25 @@ int llm_cuda_embed(const float* table, int vocab, int dim, const int32_t* tokens
   });
 }
 
+int llm_cuda_rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* out) {
+  return guarded([&] {
+    if (!(dim > 0 && T >= 0)) throw std::invalid_argument("rmsnorm: need dim > 0, T >= 0");
+    if (!(eps >= 0.0f)) throw std::invalid_argument("rmsnorm: eps must be >= 0");
+    if (!(x && w && out)) throw std::invalid_argument("rmsnorm: null pointer");
+    if (T == 0) return;
+    const std::size_t bytes = static_cast<std::size_t>(T) * dim * sizeof(float);
+    llm::DeviceBuffer d_x = to_device(x, bytes);
+    const llm::DeviceBuffer d_w = to_device(w, static_cast<std::size_t>(dim) * sizeof(float));
+    llm::DeviceBuffer d_out;
+    float* dst = d_x.as<float>();  // out == x on the host: run in place on the device too
+    if (out != x) {
+      d_out = llm::DeviceBuffer(bytes);
+      dst = d_out.as<float>();
+    }
+    llm::cuda::rmsnorm(d_x.as<const float>(), d_w.as<const float>(), T, dim, eps, dst);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(out, dst, bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
 }  // extern "C"

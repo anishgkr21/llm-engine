@@ -19,6 +19,7 @@ void require(bool ok, const std::string& msg) {
 }
 
 constexpr int kEmbedThreads = 256;
+constexpr int kNormThreads = 256;  // a power of two: the tree reduction halves it each step
 
 // One block per token. The block's threads copy the row together: thread i copies
 // elements i, i + 256, i + 512, ... Neighbouring threads touch neighbouring addresses,
@@ -34,6 +35,36 @@ __global__ void embed_kernel(const float* __restrict__ table, int dim, const int
   for (int i = threadIdx.x; i < dim; i += blockDim.x) dst[i] = src[i];
 }
 
+// RMSNorm: one block per row, 256 threads (D23).
+// 1. Each thread sums the squares of elements i, i+256, ... in fp32 (nvcc fuses
+//    sum + x*x into one fma, which rounds once instead of twice).
+// 2. The 256 partial sums are added in a tree in shared memory: 128 threads add pairs,
+//    then 64, ..., then 1. __syncthreads() between steps, so no thread reads a partial
+//    sum before the thread writing it has finished. The order is fixed, so the result
+//    is the same on every run.
+// 3. Every thread reads the total and computes the same inv_rms (correctly rounded
+//    sqrtf and division: no fast-math), then scales its own elements in HF's order.
+// In place (out == x) is safe: every read for the sum happens before the first barrier,
+// and in step 3 each element is read and then written by the same thread. So x and
+// out carry no __restrict__.
+__global__ void rmsnorm_kernel(const float* x, const float* w, int dim, float eps, float* out) {
+  __shared__ float partial[kNormThreads];
+  const float* xr = x + static_cast<int64_t>(blockIdx.x) * dim;
+  float* yr = out + static_cast<int64_t>(blockIdx.x) * dim;
+
+  float sum = 0.0f;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) sum += xr[i] * xr[i];
+  partial[threadIdx.x] = sum;
+  __syncthreads();
+  for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+    if (static_cast<int>(threadIdx.x) < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
+    __syncthreads();
+  }
+
+  const float inv_rms = 1.0f / sqrtf(partial[0] / static_cast<float>(dim) + eps);
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) yr[i] = w[i] * (xr[i] * inv_rms);
+}
+
 }  // namespace
 
 void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
@@ -43,6 +74,16 @@ void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T,
   if (T == 0) return;  // a launch with zero blocks is an error, and there is nothing to do
   embed_kernel<<<T, kEmbedThreads>>>(table, dim, tokens, out);
   CUDA_CHECK(cudaGetLastError());  // launch errors; the copy itself runs asynchronously
+}
+
+void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* out) {
+  // The same argument checks and messages as llm::cpu::rmsnorm.
+  require(dim > 0 && T >= 0, "rmsnorm: need dim > 0, T >= 0");
+  require(eps >= 0.0f, "rmsnorm: eps must be >= 0");
+  require(x && w && out, "rmsnorm: null pointer");
+  if (T == 0) return;
+  rmsnorm_kernel<<<T, kNormThreads>>>(x, w, dim, eps, out);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace llm::cuda

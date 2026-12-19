@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 1  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 2  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -61,6 +61,7 @@ class CudaOps:
         lib.llm_cuda_abi_version.argtypes, lib.llm_cuda_abi_version.restype = [], _c_int
         lib.llm_cuda_last_error.argtypes, lib.llm_cuda_last_error.restype = [], ctypes.c_char_p
         lib.llm_cuda_embed.argtypes = [_F32, _c_int, _c_int, _I32, _c_int, _F32]
+        lib.llm_cuda_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
         if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
             raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
         self.lib = lib
@@ -75,6 +76,16 @@ class CudaOps:
         assert table.ndim == 2 and tokens.ndim == 1
         out = np.empty((tokens.size, table.shape[1]), dtype=np.float32)
         self._check(self.lib.llm_cuda_embed(table, table.shape[0], table.shape[1], tokens, tokens.size, out))
+        return out
+
+    def rmsnorm(self, x: np.ndarray, w: np.ndarray, eps: float, inplace: bool = False) -> np.ndarray:
+        """x [T, dim], w [dim] -> [T, dim]. inplace=True passes out == x, so the kernel
+        runs in place on the device; x itself is then overwritten."""
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        w = np.ascontiguousarray(w, dtype=np.float32)
+        assert x.ndim == 2 and w.shape == (x.shape[1],), (x.shape, w.shape)
+        out = x if inplace else np.empty_like(x)
+        self._check(self.lib.llm_cuda_rmsnorm(x, w, x.shape[0], x.shape[1], eps, out))
         return out
 
 

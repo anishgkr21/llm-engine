@@ -450,3 +450,29 @@ Approved 2026-12-19, with all four recommendations: embedding as the first kerne
   - **Upload, measured:** Llama 3.2 1B, 4,943,257,600 bytes in **1.075 s (4.60 GB/s)**; TinyLlama, 4,400,193,536 bytes in **1.010 s (4.35 GB/s)**. Every pointer was at the right offset, the readback was identical, and the embedding lookup from the uploaded table was bit-identical to the CPU's.
   - **What that says about the D7 change:** the plain pageable copy costs about one second per model load, once. This run does not show how much pinned double-buffering would save, because that path was not measured. At this cost it stays deferred.
   - **The colon-parser fix (`be3c456`) is verified on GPU:** `test_device_info_matches_nvidia_smi` passed for both T4s and wrote its comparison report.
+
+### D23. The first fp32 kernels: RMSNorm (12a) and SiLU-multiply (12b), and the GPU tolerance rule
+Approved 2026-12-19, with the bound below, before anything was measured.
+- **Tolerance rule for fp32 CUDA kernels.** These kernels cannot be bit-identical to the CPU ops: the CPU sums in double (D11), the GPU in fp32 and in another order. Every such kernel is compared with its **CPU op**, the more accurate reference, on every element: **at most 4 ULP and err/ref ≤ 1e-6** (`GPU_MAX_ULP`, `GPU_MAX_REL` in `tests/python/helpers.py`).
+  - **Basis:** HF's own fp32 RMSNorm is up to 3 ULP from exact (RESULTS section 2), so a GPU kernel should be no worse than HF's.
+  - **Why two measures:** err/ref alone hides large relative errors on small outputs; ULP alone says nothing about where the errors sit in a row.
+  - **Also reported:** ULPs against an exact float64 computation, and the error against HF on real activations.
+  - **If a measurement exceeds the bound,** we write down why before changing anything (D13).
+- **Compiler settings.** No `--use_fast_math`. nvcc's defaults give correctly rounded `sqrtf` and division, and `expf` within 2 ULP. Contraction of `a*b + c` into one fused multiply-add stays on: it rounds once instead of twice, which only makes results more accurate. It does mean the GPU's sum of squares is not the same expression as a naive fp32 loop.
+- **RMSNorm kernel (12a, `llm::cuda::rmsnorm`).** One block per row, 256 threads.
+  - Each thread sums the squares of elements `i`, `i+256`, … in fp32.
+  - The 256 partial sums are added in a **tree reduction** in shared memory: 128 threads add pairs, then 64, …, then 1, with `__syncthreads()` after each step so no thread reads a partial sum before it is written.
+  - Every thread then reads the total and computes the same `inv_rms = 1 / sqrtf(sum / dim + eps)`. That needs no extra broadcast step, and it is the same value in every thread.
+  - Each thread scales its own elements as `w[i] * (x[i] * inv_rms)`, HF's order of operations.
+- **RMSNorm properties.**
+  - The reduction order is fixed, so the same input always gives the same bits.
+  - Each row is one block and does not depend on T, so a row computed alone (decode) gives the same bits as in a batch (prefill), as on the CPU (D13).
+  - **In place** (`out == x`) is safe: every read for the sum happens before the first barrier, and afterwards each element is read and written by the same thread. So `x` and `out` are not `__restrict__`.
+  - Warp shuffles (`__shfl_down_sync`) instead of shared memory, and vectorized loads, are Phase 3 work.
+- **RMSNorm tests (`tests/python/test_cuda_rmsnorm.py`).**
+  - The CPU test's nine cases (normal, tiny, large, outlier, zero rows; dims 1 to 8192), plus dims 7, 255, 256 and 257 at T = 1 and T = 92, against the bound. Report: `cuda_rmsnorm_random_vs_cpu.txt`.
+  - Bit-identical when repeated; rows 0, 45 and 91 of a batch of 92 bit-identical when computed alone; in place bit-identical to out of place.
+  - T = 0, and `eps < 0` rejected with the CPU's message.
+  - **Real activations (slow + cuda):** every RMSNorm of both models on HF's captured inputs, against the CPU op (the bound) and HF (reported). Reports: `cuda_rmsnorm_real_*`.
+  - C++: `cuda_rmsnorm_matches_cpu_within_bound`, out of place and in place, so `compute-sanitizer` checks the kernel's accesses. Also argument errors.
+- **Bridge:** `llm_cuda_rmsnorm` takes host arrays like the CPU op. If `out == x` on the host, the kernel also runs in place on the device. ABI version 2.
