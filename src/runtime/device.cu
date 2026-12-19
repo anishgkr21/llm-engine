@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "runtime/cuda_check.h"
+#include "runtime/device_buffer.h"
 
 namespace llm {
 
@@ -19,14 +20,6 @@ int attribute(cudaDeviceAttr attr, int device) {
   CUDA_CHECK(cudaDeviceGetAttribute(&value, attr, device));
   return value;
 }
-
-// Frees a device allocation on every exit path, including exceptions.
-struct DeviceBuffer {
-  void* ptr = nullptr;
-  ~DeviceBuffer() {
-    if (ptr) cudaFree(ptr);  // nothing useful to do with an error in a destructor
-  }
-};
 
 __global__ void write_global_index(int* out, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -77,21 +70,19 @@ DeviceInfo query_device(int index) {
 std::vector<int> launch_check(int n) {
   if (n <= 0) throw std::invalid_argument("launch_check: n must be positive, got " + std::to_string(n));
   const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(int);
-  DeviceBuffer buf;
-  CUDA_CHECK(cudaMalloc(&buf.ptr, bytes));
-  CUDA_CHECK(cudaMemset(buf.ptr, 0xFF, bytes));  // every int becomes -1: unwritten slots show
+  DeviceBuffer buf(bytes);
+  CUDA_CHECK(cudaMemset(buf.get(), 0xFF, bytes));  // every int becomes -1: unwritten slots show
 
-  // Clear any error left by an earlier failed call (cudaGetLastError reports the most
-  // recent error from any runtime call), so the check below sees only this launch's.
-  (void)cudaGetLastError();
+  // CUDA_CHECK clears the last error when it throws (D22), so the check after the
+  // launch sees only this launch's error.
   const int threads = 256;
   const int blocks = (n + threads - 1) / threads;
-  write_global_index<<<blocks, threads>>>(static_cast<int*>(buf.ptr), n);
+  write_global_index<<<blocks, threads>>>(buf.as<int>(), n);
   CUDA_CHECK(cudaGetLastError());       // launch errors, e.g. no kernel image for this GPU
   CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran
 
   std::vector<int> out(static_cast<std::size_t>(n));
-  CUDA_CHECK(cudaMemcpy(out.data(), buf.ptr, bytes, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(out.data(), buf.get(), bytes, cudaMemcpyDeviceToHost));
   return out;
 }
 

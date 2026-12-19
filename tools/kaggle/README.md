@@ -16,7 +16,10 @@ pinned checkpoints, runs pytest, and copies the log and reports into the noteboo
 Notebook settings: **Internet on**. Accelerator: **None** for CPU-only runs, to save GPU
 quota; **GPU T4** for CUDA runs (the 2026-12-19 session had two T4s; the engine uses device 0) (`LLM_CUDA` set to `"1"` in the cell below, DESIGN.md D21). With
 `LLM_CUDA=1` the script builds with `-DLLM_CUDA=ON`, writes `reports/cuda_device.txt`
-(`llm_device_info`), and runs the CUDA tests; it stops at once if it finds no nvcc.
+(`llm_device_info`), and runs the CUDA tests; it stops at once if it finds no nvcc. It
+also runs the CUDA tests under `compute-sanitizer` when it finds it, requires every real
+checkpoint, and in `fast` mode selects `-m "not slow or cuda"` so the slow GPU tests run
+too (DESIGN.md D22).
 
 One cell (set `COMMIT` to the commit to test):
 

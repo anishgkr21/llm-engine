@@ -13,32 +13,16 @@ With LLM_CUDA=1, as run.sh sets it for GPU runs, a missing binary or nvidia-smi 
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
-from pathlib import Path
 
 import pytest
 
+from cops import cuda_exe, cuda_unavailable
 from helpers import write_report
 
-REPO = Path(__file__).resolve().parents[2]
-BUILD = Path(os.environ.get("LLM_BUILD_DIR", REPO / "build"))
-CUDA_REQUESTED = os.environ.get("LLM_CUDA") == "1"
-
-
-def unavailable(why: str):
-    if CUDA_REQUESTED:
-        pytest.fail(f"LLM_CUDA=1 but {why}")
-    pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
-
-
-def device_info_exe() -> Path:
-    for name in ("llm_device_info.exe", "llm_device_info"):
-        if (BUILD / name).is_file():
-            return BUILD / name
-    unavailable(f"llm_device_info is not built in {BUILD}")
+pytestmark = pytest.mark.cuda  # selected by run.sh's "not slow or cuda" (D22)
 
 
 PEAK_KEY = "peak dram bandwidth (computed as 2 x clock x bus width, not measured)"
@@ -110,10 +94,10 @@ def test_parse_device_info_and_bus_key():
 
 
 def test_device_info_matches_nvidia_smi():
-    exe = device_info_exe()
+    exe = cuda_exe("llm_device_info")
     smi = shutil.which("nvidia-smi")
     if smi is None:
-        unavailable("nvidia-smi is not on PATH")
+        cuda_unavailable("nvidia-smi is not on PATH")
 
     r = subprocess.run([str(exe)], capture_output=True, text=True)
     assert r.returncode == 0, f"llm_device_info failed:\n{r.stdout}\n{r.stderr}"

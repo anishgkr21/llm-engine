@@ -120,9 +120,14 @@ if(LLM_CUDA)
   # Recorded in llm_device_info's report. A list's ';' would split the definition.
   string(REPLACE ";" "," LLM_CUDA_ARCHS_STR "${CMAKE_CUDA_ARCHITECTURES}")
 
-  add_library(llm_cuda STATIC src/runtime/device.cu)
+  add_library(llm_cuda STATIC
+    src/runtime/device.cu
+    src/model/gpu_weights.cpp      # weight upload (D22)
+  )
   target_include_directories(llm_cuda PUBLIC src)
-  target_link_libraries(llm_cuda PUBLIC CUDA::cudart)
+  target_link_libraries(llm_cuda PUBLIC llm_core CUDA::cudart)
+  # Position-independent like llm_core, so it can go into a shared library.
+  set_target_properties(llm_cuda PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_compile_options(llm_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall$<COMMA>-Wextra>)
   target_compile_definitions(llm_cuda PRIVATE
@@ -132,6 +137,10 @@ if(LLM_CUDA)
   # Device report: properties, peak bandwidth from the specs, and the launch check.
   add_executable(llm_device_info src/cli/device_info.cpp)
   target_link_libraries(llm_device_info PRIVATE llm_cuda)
+
+  # Test helper driven by tests/python/test_gpu_weights.py (D22).
+  add_executable(gpu_weights_check tests/gpu_weights_check.cpp)
+  target_link_libraries(gpu_weights_check PRIVATE llm_cuda)
 
   add_executable(run_cuda_tests tests/test_main.cpp tests/test_cuda.cpp)
   target_include_directories(run_cuda_tests PRIVATE tests)

@@ -4,14 +4,17 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "runtime/cuda_check.h"
 #include "runtime/device.h"
+#include "runtime/device_buffer.h"
 #include "test_framework.h"
 
 namespace {
@@ -114,4 +117,43 @@ TEST(cuda_launch_check_rejects_non_positive) {
     }
     CHECK(threw);
   }
+}
+
+TEST(cuda_device_buffer_allocates_and_moves) {
+  llm::DeviceBuffer empty;
+  CHECK(empty.get() == nullptr && empty.size() == 0);
+  llm::DeviceBuffer zero(0);
+  CHECK(zero.get() == nullptr && zero.size() == 0);
+
+  llm::DeviceBuffer a(1000);
+  CHECK(a.get() != nullptr && a.size() == 1000);
+  CHECK(reinterpret_cast<std::uintptr_t>(a.get()) % 256 == 0);  // D22 relies on this
+  void* p = a.get();
+  llm::DeviceBuffer b(std::move(a));
+  CHECK(b.get() == p && b.size() == 1000);
+  CHECK(a.get() == nullptr && a.size() == 0);  // moved-from owns nothing
+  llm::DeviceBuffer c(10);
+  c = std::move(b);  // frees c's old allocation, takes b's
+  CHECK(c.get() == p && b.get() == nullptr);
+}
+
+TEST(cuda_device_buffer_out_of_memory_names_sizes) {
+  const std::size_t huge = std::size_t{1} << 50;  // 1 PiB: more than any GPU has
+  std::string msg;
+  try {
+    llm::DeviceBuffer buf(huge);
+  } catch (const std::runtime_error& e) {
+    msg = e.what();
+  }
+  CHECK(contains(msg, std::to_string(huge).c_str()));
+  CHECK(contains(msg, "out of device memory"));
+  CHECK(contains(msg, "bytes free of"));
+  // The failed cudaMalloc must not be reported again by the next launch (D22).
+  std::vector<int> got;
+  try {
+    got = llm::launch_check(10);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+  }
+  CHECK(got.size() == 10);
 }

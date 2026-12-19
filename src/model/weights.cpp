@@ -274,11 +274,13 @@ const void* WeightFile::tensor_data(const std::string& name) const {
   return data_ + tensor(name).offset;
 }
 
-ModelWeights WeightFile::weights() const {
+ModelWeights WeightFile::weights_at(const uint8_t* base) const {
   for (const TensorInfo& t : tensors_) {
     if (t.dtype != DType::F32) fail(cat(t.name, ": dtype ", dtype_name(t.dtype), "; weights() needs f32"));
   }
-  auto f32 = [this](const std::string& name) { return static_cast<const float*>(tensor_data(name)); };
+  auto f32 = [this, base](const std::string& name) {
+    return reinterpret_cast<const float*>(base + tensor(name).offset);
+  };
 
   ModelWeights w;
   w.config = config_;

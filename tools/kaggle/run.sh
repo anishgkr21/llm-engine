@@ -4,8 +4,10 @@
 #
 #   bash tools/kaggle/run.sh [fast|full]      (default: fast)
 #
-#   fast  C++ tests and `pytest -m "not slow"`.
-#   full  C++ tests and the whole pytest suite; every real checkpoint must download.
+#   fast  C++ tests and `pytest -m "not slow"`; with LLM_CUDA=1, `-m "not slow or cuda"`,
+#         which adds the slow CUDA tests (real-model GPU upload, D22).
+#   full  C++ tests and the whole pytest suite.
+#   Every real checkpoint must download in full mode and whenever LLM_CUDA=1.
 #
 # Environment:
 #   HF_TOKEN   Hugging Face token, needed for the gated Llama 3.2 (Kaggle: a Secret).
@@ -17,6 +19,8 @@
 #   LLM_CUDA   1 to build and test the CUDA code (DESIGN.md D21; needs nvcc 12+ and a GPU),
 #              0 or unset for the CPU-only build. nvcc is taken from CUDACXX if set, else
 #              PATH, else /usr/local/cuda/bin/nvcc; with LLM_CUDA=1 not finding it is an error.
+#              compute-sanitizer is looked for on PATH, then next to nvcc; if found, the
+#              CUDA tests also run under its memcheck tool (D22), else "not found" is logged.
 set -euo pipefail
 
 MODE="${1:-fast}"
@@ -66,6 +70,16 @@ if [ "$LLM_CUDA" = 1 ]; then
   "$NVCC" --version
   export CUDACXX="$NVCC"                  # CMake's CUDA compiler
   export PATH="$(dirname "$NVCC"):$PATH"  # so the environment report finds it too
+  # compute-sanitizer (memcheck: out-of-bounds and misaligned accesses, leaks). Exported
+  # so test_gpu_weights.py can run gpu_weights_check under it too.
+  if command -v compute-sanitizer >/dev/null 2>&1; then
+    export LLM_SANITIZER="$(command -v compute-sanitizer)"
+  elif [ -x "$(dirname "$NVCC")/compute-sanitizer" ]; then
+    export LLM_SANITIZER="$(dirname "$NVCC")/compute-sanitizer"
+  else
+    unset LLM_SANITIZER
+  fi
+  echo "compute-sanitizer: ${LLM_SANITIZER:-not found}"
   if command -v nvidia-smi >/dev/null 2>&1; then
     nvidia-smi || echo "nvidia-smi failed (exit $?)"
   else
@@ -134,8 +148,17 @@ fi
 step "C++ unit tests"
 ctest --test-dir "$REPO/build" --output-on-failure
 
+# Memory errors in kernels (out-of-bounds reads or writes) often pass a test silently;
+# memcheck reports them. CUDA API errors are not reported here: CUDA_CHECK already
+# turns them into exceptions, and some tests cause them on purpose (D22).
+if [ "$LLM_CUDA" = 1 ] && [ -n "${LLM_SANITIZER:-}" ]; then
+  step "CUDA tests under compute-sanitizer memcheck"
+  "$LLM_SANITIZER" --tool memcheck --leak-check full --report-api-errors no --error-exitcode 1 \
+    "$REPO/build/run_cuda_tests"
+fi
+
 step "Real checkpoints at their pinned revisions"
-if [ "$MODE" = full ]; then
+if [ "$MODE" = full ] || [ "$LLM_CUDA" = 1 ]; then
   "$PY" "$REPO/tools/kaggle/download_models.py" --require-all
 else
   "$PY" "$REPO/tools/kaggle/download_models.py"
@@ -144,7 +167,11 @@ fi
 step "pytest ($MODE)"
 cd "$REPO/tests/python"
 PYTEST_ARGS=(-p no:cacheprovider --basetemp="$WORK/pytest" --durations=20 -rs)
-[ "$MODE" = fast ] && PYTEST_ARGS+=(-m "not slow")
+if [ "$MODE" = fast ] && [ "$LLM_CUDA" = 1 ]; then
+  PYTEST_ARGS+=(-m "not slow or cuda")
+elif [ "$MODE" = fast ]; then
+  PYTEST_ARGS+=(-m "not slow")
+fi
 set +e
 "$PY" -m pytest "${PYTEST_ARGS[@]}"
 STATUS=$?

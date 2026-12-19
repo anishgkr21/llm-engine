@@ -5,8 +5,9 @@
 //   const float* wq0 = w.layers[0].wq;      // [q_dim, dim], row-major
 //
 // The whole data section is read into one 4096-byte-aligned buffer, and every
-// tensor pointer is buffer_base + offset. When CUDA arrives, GPU upload copies
-// the same buffer into one device allocation and reuses the same offsets.
+// tensor pointer is buffer_base + offset. GPU upload (model/gpu_weights.h, D22)
+// copies the same buffer into one device allocation and reuses the same offsets
+// through weights_at().
 // All errors (bad file, failed validation) throw std::runtime_error.
 #pragma once
 
@@ -83,7 +84,12 @@ class WeightFile {
 
   // Typed f32 pointers for the forward pass. Throws unless every tensor is f32
   // (Phase 1 is f32-only, DESIGN.md D2).
-  ModelWeights weights() const;
+  ModelWeights weights() const { return weights_at(data_); }
+
+  // The same pointers for a copy of the data section at another address, such as a
+  // device allocation (D22): each one is base + the tensor's offset. Never
+  // dereferences base. Same f32 check as weights().
+  ModelWeights weights_at(const uint8_t* base) const;
 
  private:
   ModelConfig config_;

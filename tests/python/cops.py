@@ -27,6 +27,27 @@ class OpError(RuntimeError):
     """A C op returned an error code."""
 
 
+BUILD = Path(os.environ.get("LLM_BUILD_DIR", REPO / "build"))
+CUDA_REQUESTED = os.environ.get("LLM_CUDA") == "1"  # run.sh exports it (D21)
+
+
+def cuda_unavailable(why: str):
+    """Skip a CUDA test when the CUDA build was not requested (Windows, CPU runs);
+    fail it when it was (LLM_CUDA=1), so a GPU run cannot pass by skipping (D21)."""
+    import pytest
+    if CUDA_REQUESTED:
+        pytest.fail(f"LLM_CUDA=1 but {why}")
+    pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
+
+
+def cuda_exe(name: str) -> Path:
+    """A program built only with -DLLM_CUDA=ON, e.g. llm_device_info."""
+    for n in (f"{name}.exe", name):
+        if (BUILD / n).is_file():
+            return BUILD / n
+    cuda_unavailable(f"{name} is not built in {BUILD}")
+
+
 # void (*)(void* user, const char* name, const float* data, int rows, int cols)
 TRACE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_float),
                             ctypes.c_int, ctypes.c_int)
