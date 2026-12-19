@@ -123,6 +123,7 @@ if(LLM_CUDA)
   add_library(llm_cuda STATIC
     src/runtime/device.cu
     src/model/gpu_weights.cpp      # weight upload (D22)
+    src/kernels/cuda_ops.cu        # CUDA ops: embedding lookup (D22)
   )
   target_include_directories(llm_cuda PUBLIC src)
   target_link_libraries(llm_cuda PUBLIC llm_core CUDA::cudart)
@@ -137,6 +138,11 @@ if(LLM_CUDA)
   # Device report: properties, peak bandwidth from the specs, and the launch check.
   add_executable(llm_device_info src/cli/device_info.cpp)
   target_link_libraries(llm_device_info PRIVATE llm_cuda)
+
+  # C interface to the CUDA ops, loaded by the Python tests through ctypes (D22).
+  add_library(llm_cuda_ops SHARED src/kernels/cuda_c_api.cpp)
+  target_link_libraries(llm_cuda_ops PRIVATE llm_cuda)
+  set_target_properties(llm_cuda_ops PROPERTIES CXX_VISIBILITY_PRESET hidden)
 
   # Test helper driven by tests/python/test_gpu_weights.py (D22).
   add_executable(gpu_weights_check tests/gpu_weights_check.cpp)

@@ -12,8 +12,14 @@ namespace llm::cpu {
 
 // Embedding lookup: out[t, :] = table[tokens[t], :].
 //   table: [vocab, dim]   tokens: [T]   out: [T, dim]
-// Throws if any token id is outside [0, vocab).
+// Throws if any token id is outside [0, vocab); then nothing is written.
 void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out);
+
+// The token-id check embed() runs, on its own: throws std::invalid_argument naming the
+// first id outside [0, vocab) and its position. The GPU path runs it on the host
+// before copying tokens to the device, since a kernel cannot throw (DESIGN.md D22);
+// sharing it keeps the two error messages identical.
+void check_embed_tokens(const int32_t* tokens, int T, int vocab);
 
 // RMSNorm, as in LlamaRMSNorm:
 //   out[t, i] = w[i] * x[t, i] / sqrt(mean_j(x[t, j]^2) + eps)

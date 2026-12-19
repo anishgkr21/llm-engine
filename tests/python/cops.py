@@ -40,6 +40,44 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
+CUDA_ABI_VERSION = 1  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
+
+
+def find_cuda_library() -> Path | None:
+    for name in CUDA_LIB_NAMES:
+        if (BUILD / name).is_file():
+            return BUILD / name
+    return None
+
+
+class CudaOps:
+    """The CUDA ops bridge (src/kernels/cuda_c_api.h, D22). Same wrappers and shapes as
+    Ops; each call copies its inputs to the GPU, runs the kernel and copies back."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        lib = ctypes.CDLL(str(path))
+        lib.llm_cuda_abi_version.argtypes, lib.llm_cuda_abi_version.restype = [], _c_int
+        lib.llm_cuda_last_error.argtypes, lib.llm_cuda_last_error.restype = [], ctypes.c_char_p
+        lib.llm_cuda_embed.argtypes = [_F32, _c_int, _c_int, _I32, _c_int, _F32]
+        if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
+            raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
+        self.lib = lib
+
+    def _check(self, rc: int) -> None:
+        if rc != 0:
+            raise OpError(self.lib.llm_cuda_last_error().decode())
+
+    def embed(self, table: np.ndarray, tokens) -> np.ndarray:
+        table = np.ascontiguousarray(table, dtype=np.float32)
+        tokens = np.ascontiguousarray(tokens, dtype=np.int32)
+        assert table.ndim == 2 and tokens.ndim == 1
+        out = np.empty((tokens.size, table.shape[1]), dtype=np.float32)
+        self._check(self.lib.llm_cuda_embed(table, table.shape[0], table.shape[1], tokens, tokens.size, out))
+        return out
+
+
 def cuda_exe(name: str) -> Path:
     """A program built only with -DLLM_CUDA=ON, e.g. llm_device_info."""
     for n in (f"{name}.exe", name):

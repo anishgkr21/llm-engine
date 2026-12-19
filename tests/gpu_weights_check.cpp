@@ -3,12 +3,15 @@
 //
 //   gpu_weights_check model.bin [--device I] [--corrupt-byte N]
 //
-// Checks, none of which runs a kernel of ours:
+// Checks; the first three run no kernel of ours:
 //   - the device base is 256-byte aligned;
 //   - every pointer in GpuWeights sits at the same offset from the device base as
 //     the matching ModelWeights pointer from the host base;
 //   - readback: the whole device copy, read back in 64 MiB chunks, equals the host
-//     buffer byte for byte.
+//     buffer byte for byte;
+//   - embed check: llm::cuda::embed on the uploaded table returns exactly the rows
+//     llm::cpu::embed returns from the host table, for fixed ids at both ends of the
+//     vocabulary and in the middle (run before any --corrupt-byte).
 // --corrupt-byte N flips byte N of the device copy after the upload, so the readback
 // must then report exactly that byte: a check that the comparison can fail.
 // Prints "key: value" lines ending with "result: ok" or "result: FAILED".
@@ -26,9 +29,12 @@
 #include <utility>
 #include <vector>
 
+#include "kernels/cpu_ops.h"
+#include "kernels/cuda_ops.h"
 #include "model/gpu_weights.h"
 #include "model/weights.h"
 #include "runtime/cuda_check.h"
+#include "runtime/device_buffer.h"
 
 namespace {
 
@@ -112,6 +118,31 @@ int main(int argc, char** argv) {
     } else {
       std::printf("pointer offsets: FAILED, first at %s\n", bad_field.c_str());
       ok = false;
+    }
+
+    // Embedding lookup from the uploaded table vs the CPU op on the host table.
+    {
+      const int vocab = file.config().vocab_size, dim = file.config().dim;
+      const std::vector<int32_t> ids = {0, 1, 2, vocab / 2, vocab - 2, vocab - 1, 0};  // 0 twice
+      const int T = static_cast<int>(ids.size());
+      const size_t out_floats = static_cast<size_t>(T) * dim;
+      std::vector<float> want(out_floats), got(out_floats);
+      llm::cpu::embed(file.weights().embed, vocab, dim, ids.data(), T, want.data());
+      llm::cpu::check_embed_tokens(ids.data(), T, vocab);
+      llm::DeviceBuffer d_ids(ids.size() * sizeof(int32_t));
+      llm::DeviceBuffer d_out(out_floats * sizeof(float));
+      CUDA_CHECK(cudaMemcpy(d_ids.get(), ids.data(), d_ids.size(), cudaMemcpyHostToDevice));
+      llm::cuda::embed(gpu.weights().device.embed, vocab, dim, d_ids.as<const int32_t>(), T, d_out.as<float>());
+      CUDA_CHECK(cudaDeviceSynchronize());
+      CUDA_CHECK(cudaMemcpy(got.data(), d_out.get(), d_out.size(), cudaMemcpyDeviceToHost));
+      size_t bad = 0;
+      for (size_t i = 0; i < out_floats; ++i) bad += std::memcmp(&got[i], &want[i], sizeof(float)) != 0;
+      if (bad == 0) {
+        std::printf("embed check: %d tokens x %d floats, bit-identical to the CPU lookup\n", T, dim);
+      } else {
+        std::printf("embed check: FAILED, %zu of %zu floats differ from the CPU lookup\n", bad, out_floats);
+        ok = false;
+      }
     }
 
     if (corrupt >= 0) {

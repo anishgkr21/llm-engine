@@ -3,6 +3,8 @@ build/gpu_weights_check (tests/gpu_weights_check.cpp).
 
 The helper uploads a model.bin, then checks the device copy without running any kernel
 of ours: base alignment, every tensor pointer's offset, and a byte-for-byte readback.
+It also runs the embedding kernel on the uploaded table (D22's 11b) and requires the
+CPU lookup's exact bits, for ids at both ends of the vocabulary and in the middle.
 --corrupt-byte flips one device byte after the upload, to show the readback check can
 fail and names the exact byte.
 
@@ -51,6 +53,7 @@ def assert_ok(r: subprocess.CompletedProcess, model: Path):
     assert "device base aligned to 256 bytes: yes" in r.stdout
     assert re.search(r"^pointer offsets: ok \(\d+ pointers\)$", r.stdout, re.M), out
     assert f"readback: identical ({size} bytes)" in r.stdout
+    assert re.search(r"^embed check: 7 tokens x \d+ floats, bit-identical to the CPU lookup$", r.stdout, re.M), out
 
 
 @pytest.fixture(scope="module")

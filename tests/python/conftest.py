@@ -59,6 +59,17 @@ def ops():
 
 
 @pytest.fixture(scope="session")
+def cuda_ops():
+    """The CUDA ops bridge (build/libllm_cuda_ops.so, D22). Skips without the CUDA
+    build; fails instead when LLM_CUDA=1."""
+    import cops
+    path = cops.find_cuda_library()
+    if path is None:
+        cops.cuda_unavailable(f"llm_cuda_ops is not built in {cops.BUILD}")
+    return cops.CudaOps(path)
+
+
+@pytest.fixture(scope="session")
 def hf_reference(tmp_path_factory):
     """hf_reference(repo, prompt_name) -> helpers.Reference.
 

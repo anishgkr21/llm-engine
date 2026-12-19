@@ -6,12 +6,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "kernels/cpu_ops.h"
+#include "kernels/cuda_ops.h"
 #include "runtime/cuda_check.h"
 #include "runtime/device.h"
 #include "runtime/device_buffer.h"
@@ -156,4 +159,45 @@ TEST(cuda_device_buffer_out_of_memory_names_sizes) {
     std::fprintf(stderr, "    %s\n", e.what());
   }
   CHECK(got.size() == 10);
+}
+
+// llm::cuda::embed against llm::cpu::embed: bit-identical (D22). The Python tests
+// cover more shapes through llm_cuda_ops; this one needs no Python.
+TEST(cuda_embed_matches_cpu_bitwise) {
+  const int vocab = 50, dim = 257;  // 257: the last 256-thread pass is one element
+  std::vector<float> table(static_cast<std::size_t>(vocab) * dim);
+  for (std::size_t i = 0; i < table.size(); ++i) table[i] = static_cast<float>(i) * 0.37f - 1000.0f;
+  const std::vector<int32_t> ids = {0, 49, 7, 7, 25};
+  const int T = static_cast<int>(ids.size());
+  std::vector<float> want(static_cast<std::size_t>(T) * dim), got(want.size(), -1.0f);
+  llm::cpu::embed(table.data(), vocab, dim, ids.data(), T, want.data());
+  try {
+    llm::DeviceBuffer d_table(table.size() * sizeof(float)), d_ids(ids.size() * sizeof(int32_t)),
+        d_out(got.size() * sizeof(float));
+    CUDA_CHECK(cudaMemcpy(d_table.get(), table.data(), d_table.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ids.get(), ids.data(), d_ids.size(), cudaMemcpyHostToDevice));
+    llm::cuda::embed(d_table.as<const float>(), vocab, dim, d_ids.as<const int32_t>(), T, d_out.as<float>());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(got.data(), d_out.get(), d_out.size(), cudaMemcpyDeviceToHost));
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+  }
+  CHECK(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0);
+}
+
+TEST(cuda_embed_rejects_bad_arguments) {
+  int threw = 0;
+  for (int which = 0; which < 3; ++which) {
+    try {
+      float dummy = 0;
+      if (which == 0) llm::cuda::embed(&dummy, 0, 4, nullptr, 0, &dummy);   // vocab 0
+      if (which == 1) llm::cuda::embed(&dummy, 4, 4, nullptr, -1, &dummy);  // T < 0
+      if (which == 2) llm::cuda::embed(nullptr, 4, 4, nullptr, 0, &dummy);  // null table
+    } catch (const std::invalid_argument&) {
+      ++threw;
+    }
+  }
+  CHECK(threw == 3);
+  float dummy = 0;
+  llm::cuda::embed(&dummy, 4, 4, nullptr, 0, &dummy);  // T == 0: nothing to do, no launch
 }

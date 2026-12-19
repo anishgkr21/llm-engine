@@ -1,0 +1,75 @@
+#include "kernels/cuda_c_api.h"
+
+#include <cuda_runtime.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <stdexcept>
+
+#include "kernels/cpu_ops.h"
+#include "kernels/cuda_ops.h"
+#include "runtime/cuda_check.h"
+#include "runtime/device_buffer.h"
+
+namespace {
+
+// A plain char buffer with no destructor, as in c_api.cpp (D13): no thread_local or
+// global objects with non-trivial destructors in these libraries.
+thread_local char g_last_error[1024];
+
+void set_error(const char* msg) {
+  std::strncpy(g_last_error, msg, sizeof g_last_error - 1);
+  g_last_error[sizeof g_last_error - 1] = '\0';
+}
+
+// Runs f, turning any C++ exception into an error code plus a stored message.
+template <typename F>
+int guarded(F&& f) {
+  try {
+    f();
+    g_last_error[0] = '\0';
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(e.what());
+    return 1;
+  } catch (...) {
+    set_error("unknown C++ exception");
+    return 2;
+  }
+}
+
+// Host array -> new device buffer.
+llm::DeviceBuffer to_device(const void* host, std::size_t bytes) {
+  llm::DeviceBuffer buf(bytes);
+  if (bytes > 0) CUDA_CHECK(cudaMemcpy(buf.get(), host, bytes, cudaMemcpyHostToDevice));
+  return buf;
+}
+
+}  // namespace
+
+extern "C" {
+
+int llm_cuda_abi_version(void) { return LLM_CUDA_ABI_VERSION; }
+
+const char* llm_cuda_last_error(void) { return g_last_error; }
+
+int llm_cuda_embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
+  return guarded([&] {
+    if (!(vocab > 0 && dim > 0 && T >= 0)) throw std::invalid_argument("embed: need vocab > 0, dim > 0, T >= 0");
+    if (!(table && out && (tokens || T == 0))) throw std::invalid_argument("embed: null pointer");
+    llm::cpu::check_embed_tokens(tokens, T, vocab);  // on the host: the kernel trusts the ids (D22)
+    if (T == 0) return;
+    const std::size_t table_bytes = static_cast<std::size_t>(vocab) * dim * sizeof(float);
+    const std::size_t out_bytes = static_cast<std::size_t>(T) * dim * sizeof(float);
+    const llm::DeviceBuffer d_table = to_device(table, table_bytes);
+    const llm::DeviceBuffer d_tokens = to_device(tokens, static_cast<std::size_t>(T) * sizeof(int32_t));
+    llm::DeviceBuffer d_out(out_bytes);
+    llm::cuda::embed(d_table.as<const float>(), vocab, dim, d_tokens.as<const int32_t>(), T, d_out.as<float>());
+    CUDA_CHECK(cudaDeviceSynchronize());  // errors while the kernel ran
+    CUDA_CHECK(cudaMemcpy(out, d_out.get(), out_bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
+}  // extern "C"

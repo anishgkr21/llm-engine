@@ -427,3 +427,20 @@ Approved 2026-12-19, with all four recommendations: embedding as the first kerne
   - `-m "not slow or cuda"` collects 154 tests, which include the two real-model upload tests.
   - The host code that calls CUDA (`gpu_weights.cpp`, `gpu_weights_check.cpp`, `test_cuda.cpp`) compiles with `-Wall -Wextra -Wpedantic` against a stub `cuda_runtime.h` that only declares the functions used: a syntax and type check, nothing more.
   - **Not compiled with nvcc or run;** the T4 run is the first.
+- **Embedding kernel (11b, `src/kernels/cuda_ops.{h,cu}`).** `llm::cuda::embed` has the CPU op's arguments, but they are device pointers. The design:
+  - One block per token, 256 threads. Thread `i` copies elements `i`, `i+256`, and so on.
+  - Neighbouring threads touch neighbouring addresses, so each warp's 32 reads and writes combine into a few wide transactions (coalescing). Every thread of a block reads the same `tokens[t]`, which the hardware serves as one broadcast.
+  - Row starts are computed in 64 bits. `vocab × dim` is 262,668,288 for Llama, inside int32, but a larger model would not be.
+  - The op launches on the default stream and returns without waiting. Launch errors throw; errors inside the kernel appear at the next synchronizing call. `T = 0` launches nothing, since a zero-block launch is an error. Wider `float4` loads are Phase 3 work.
+- **Token ids are checked on the host.** A kernel cannot throw, and a bad id would read outside the table: garbage, or an illegal-address error that poisons the CUDA context. `llm::cpu::check_embed_tokens` is the check that `llm::cpu::embed` now runs before copying anything (so a failed call no longer leaves rows partly written). Whoever copies ids to the device runs it on the host first: the C bridge now, the forward pass later. Sharing it keeps the CPU and GPU messages identical. The kernel's header states that it trusts the ids.
+- **C bridge (`src/kernels/cuda_c_api.{h,cpp}` → `libllm_cuda_ops.so`).** It is a separate library with its own ABI version (1) and `llm_cuda_last_error`, so `llm_ops` stays exactly as it was, on Windows too. The functions take **host** arrays: copy in, run, synchronize, copy back. That keeps the ctypes tests shaped like the CPU ones. The engine itself will call `llm::cuda::*` with device pointers. It follows the same rules as `c_api.cpp`: no exception crosses the boundary, and the error buffer is a `thread_local char[]` with no destructor. Python: `cops.CudaOps` and the `cuda_ops` fixture.
+- **Embedding tests: bit-identical, not a tolerance**, because a lookup is a copy. Bits are compared (`view(uint32)`), so signed zeros and NaN payloads count.
+  - `test_cuda_embed.py` compares with the CPU op and numpy `table[tokens]` for dims 1, 7, 255, 256, 257 and 2048 × T 1, 5 and 300. Every way the 256-thread loop can end is covered: fewer elements than threads, exactly one pass, one element into a second pass. Ids include 0, vocab−1 and repeats.
+  - Also tested: special bit patterns copied exactly (±0, subnormals, ±inf, NaN payloads); T = 0; ids −1 and `vocab` rejected with exactly the CPU's message, with the bridge still usable afterwards.
+  - C++ (`run_cuda_tests`): `cuda_embed_matches_cpu_bitwise` (dim 257) and argument errors.
+  - Real models: `gpu_weights_check` looks up ids {0, 1, 2, vocab/2, vocab−2, vocab−1, 0} in the **uploaded** table. It requires the CPU lookup's exact bits from the host table, for the synthetic checkpoints and both real models.
+- **Checked on the dev PC, 11b:**
+  - The default build passes CTest.
+  - The fast suite gives 146 passed and 28 skipped (the CUDA tests), including the CPU embed tests after the `check_embed_tokens` change.
+  - `cuda_c_api.cpp`, `gpu_weights_check.cpp` and `test_cuda.cpp` compile against the stub header.
+  - `cuda_ops.cu` (the kernel itself) cannot be compiled here even that way. **Nothing in 11a or 11b has been compiled with nvcc or run;** the T4 run is the first.

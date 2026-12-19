@@ -22,17 +22,23 @@ void require(bool ok, const std::string& msg) {
 
 }  // namespace
 
-void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
-  require(vocab > 0 && dim > 0 && T >= 0, "embed: need vocab > 0, dim > 0, T >= 0");
-  require(table && out && (tokens || T == 0), "embed: null pointer");
-  const size_t row = static_cast<size_t>(dim);
+void check_embed_tokens(const int32_t* tokens, int T, int vocab) {
   for (int t = 0; t < T; ++t) {
     const int32_t id = tokens[t];
     require(id >= 0 && id < vocab, "embed: token id " + std::to_string(id) + " at position " +
                                        std::to_string(t) + " out of range [0, " +
                                        std::to_string(vocab) + ")");
+  }
+}
+
+void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
+  require(vocab > 0 && dim > 0 && T >= 0, "embed: need vocab > 0, dim > 0, T >= 0");
+  require(table && out && (tokens || T == 0), "embed: null pointer");
+  check_embed_tokens(tokens, T, vocab);
+  const size_t row = static_cast<size_t>(dim);
+  for (int t = 0; t < T; ++t) {
     // A plain copy: the output is bit-identical to the table row.
-    std::memcpy(out + t * row, table + static_cast<size_t>(id) * row, row * sizeof(float));
+    std::memcpy(out + t * row, table + static_cast<size_t>(tokens[t]) * row, row * sizeof(float));
   }
 }
 
