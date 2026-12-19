@@ -6,6 +6,7 @@
 // fails. Exit status: 0 if every device was queried and passed the launch check, 1 if
 // anything failed (including no GPU or no driver), 2 for bad arguments.
 // tests/python/test_cuda_device.py parses this output: keep the "key: value" lines stable.
+// A device line holds exactly one ": ", so keys and values must not contain one.
 #include <cstddef>
 #include <cstdio>
 #include <exception>
@@ -27,6 +28,12 @@ std::string bytes_str(std::size_t b) {
   return buf;
 }
 
+std::string kib_str(std::size_t b) {  // for sizes well under 1 MiB, e.g. shared memory
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%zu bytes (%.1f KiB)", b, b / 1024.0);
+  return buf;
+}
+
 // The launch check: n threads, so the last of the 256-thread blocks is only partly used.
 constexpr int kLaunchThreads = 100000;
 
@@ -45,12 +52,12 @@ bool report_device(int index, std::vector<std::string>& out) {
   out.push_back("  cudaMemGetInfo free: " + bytes_str(d.mem_info_free));
   out.push_back("  cudaMemGetInfo total: " + bytes_str(d.mem_info_total));
   out.push_back("  l2 cache: " + bytes_str(static_cast<std::size_t>(d.l2_cache_bytes)));
-  out.push_back("  shared memory per block: " + bytes_str(d.shared_mem_per_block));
-  out.push_back("  shared memory per block (opt-in max): " + bytes_str(d.shared_mem_per_block_optin));
-  out.push_back("  shared memory per sm: " + bytes_str(d.shared_mem_per_sm));
+  out.push_back("  shared memory per block: " + kib_str(d.shared_mem_per_block));
+  out.push_back("  shared memory per block (opt-in max): " + kib_str(d.shared_mem_per_block_optin));
+  out.push_back("  shared memory per sm: " + kib_str(d.shared_mem_per_sm));
   out.push_back("  memory clock: " + std::to_string(d.memory_clock_khz) + " kHz");
   out.push_back("  memory bus width: " + std::to_string(d.memory_bus_width_bits) + " bits");
-  out.push_back(std::string("  peak dram bandwidth (computed: 2 x clock x bus width; not measured): ") + peak);
+  out.push_back(std::string("  peak dram bandwidth (computed as 2 x clock x bus width, not measured): ") + peak);
   out.push_back("  cuda driver supports: " + version_str(d.driver_version));
   out.push_back("  cuda runtime: " + version_str(d.runtime_version));
 

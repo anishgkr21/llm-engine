@@ -41,14 +41,21 @@ def device_info_exe() -> Path:
     unavailable(f"llm_device_info is not built in {BUILD}")
 
 
+PEAK_KEY = "peak dram bandwidth (computed as 2 x clock x bus width, not measured)"
+LAUNCH_KEY = "launch check (100000 threads, blocks of 256)"
+
+
 def parse_device_info(text: str) -> list[dict[str, str]]:
-    """The "device N:" sections of llm_device_info's output, as key -> value."""
+    """The "device N:" sections of llm_device_info's output, as key -> value. Each device
+    line must hold exactly one ": " (device_info.cpp keeps keys and values free of it);
+    anything else is an error here, not a missing key later."""
     devices: list[dict[str, str]] = []
     for line in text.splitlines():
         if re.fullmatch(r"device \d+:", line):
             devices.append({})
-        elif line.startswith("  ") and devices and ": " in line:
-            key, value = line.strip().split(": ", 1)
+        elif line.startswith("  ") and devices:
+            assert line.count(": ") == 1, f"device line must hold exactly one ': ': {line!r}"
+            key, value = line.strip().split(": ")
             devices[-1][key] = value
     return devices
 
@@ -60,10 +67,45 @@ def bus_key(bus_id: str) -> tuple[int, int, int, int]:
     return tuple(int(g, 16) for g in m.groups())
 
 
+# Output of llm_device_info on a Kaggle T4 at 2408645 (2026-12-19), with the two lines this
+# commit changed updated to the new format: the peak label (it held a second ": ", which
+# broke the parser on that run) and shared memory in KiB.
+T4_OUTPUT = """build: nvcc 13.0.88, CMAKE_CUDA_ARCHITECTURES 75
+devices: 1
+device 0:
+  name: Tesla T4
+  pci bus id: 0000:00:04.0
+  compute capability: 7.5
+  sm count: 40
+  warp size: 32
+  max threads per block: 1024
+  total global memory: 15636037632 bytes (14911.7 MiB)
+  cudaMemGetInfo free: 15526068224 bytes (14806.8 MiB)
+  cudaMemGetInfo total: 15636037632 bytes (14911.7 MiB)
+  l2 cache: 4194304 bytes (4.0 MiB)
+  shared memory per block: 49152 bytes (48.0 KiB)
+  shared memory per block (opt-in max): 65536 bytes (64.0 KiB)
+  shared memory per sm: 65536 bytes (64.0 KiB)
+  memory clock: 5001000 kHz
+  memory bus width: 256 bits
+  peak dram bandwidth (computed as 2 x clock x bus width, not measured): 320.1 GB/s
+  cuda driver supports: 13.0
+  cuda runtime: 13.0
+  launch check (100000 threads, blocks of 256): passed
+result: ok
+"""
+
+
 def test_parse_device_info_and_bus_key():
-    # Machine-independent: the parser and the bus id normalisation.
-    text = "build: nvcc 12.4\ndevices: 1\ndevice 0:\n  name: Tesla T4\n  pci bus id: 0000:00:04.0\nresult: ok\n"
-    assert parse_device_info(text) == [{"name": "Tesla T4", "pci bus id": "0000:00:04.0"}]
+    # Machine-independent: the parser on real output, and the bus id normalisation.
+    [d] = parse_device_info(T4_OUTPUT)
+    assert len(d) == 19
+    assert d["pci bus id"] == "0000:00:04.0"
+    assert d[PEAK_KEY] == "320.1 GB/s"
+    assert d[LAUNCH_KEY] == "passed"
+    assert d["shared memory per block"] == "49152 bytes (48.0 KiB)"
+    with pytest.raises(AssertionError, match="exactly one"):
+        parse_device_info("device 0:\n  label (note: x): 1\n")
     assert bus_key("0000:00:04.0") == bus_key("00000000:00:04.0") == (0, 0, 4, 0)
 
 
@@ -97,9 +139,9 @@ def test_device_info_matches_nvidia_smi():
         assert d["name"] == s["name"], (d["name"], s["name"])
         assert d["compute capability"] == s["cc"], (d["compute capability"], s["cc"])
         assert 0 < cuda_mib <= s["mem_mib"], (cuda_mib, s["mem_mib"])
-        assert d["launch check (100000 threads, blocks of 256)"] == "passed"
+        assert d[LAUNCH_KEY] == "passed"
         rows.append(f"device {i}  {d['name']}  bus {d['pci bus id']}  cc {d['compute capability']} (smi {s['cc']})  "
                     f"memory: CUDA {cuda_mib:.1f} MiB, nvidia-smi {s['mem_mib']:.0f} MiB  "
                     f"memory clock: CUDA {d['memory clock']}, nvidia-smi max {s['mem_clock_mhz']} MHz  "
-                    f"peak (computed) {d['peak dram bandwidth (computed: 2 x clock x bus width; not measured)']}")
+                    f"peak (computed) {d[PEAK_KEY]}")
     write_report("cuda_device_vs_nvidia_smi", "llm_device_info vs nvidia-smi (D21)", rows)
