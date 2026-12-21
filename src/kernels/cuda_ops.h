@@ -57,6 +57,16 @@ void matmul(const float* x, const float* W, int T, int in, int out, float* y);
 // bit-identical to it. Argument checks and messages are llm::cpu::check_rope's.
 void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin);
 
+// Causal grouped-query attention, as llm::cpu::attention, in fp32 (D25 15):
+//   q, out: [T, n_heads, head_dim]   k, v: [>= start_pos+T, n_kv_heads, head_dim], one layer
+//   of the KV cache (e.g. DeviceKVCache::k(layer, 0)), already holding this call's rows.
+// One warp per (row, head): scores as in matmul, max, exp_rn, the sum, a sequential fma
+// over the keys for each output, one division; every operation round-to-nearest, so
+// tools/attention_fp32_model.py repeats it bit for bit. out may equal q. Argument checks
+// and messages are llm::cpu::check_attention's, plus start_pos + T <= 2048 (shared memory).
+void attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads, int n_kv_heads,
+               int head_dim, float* out);
+
 // exp_rn (kernels/exp_rn.cuh, D25), the softmax's exp, elementwise over n floats, for
 // testing it against its fp32 model. y must not overlap x.
 void exp_rn(const float* x, int64_t n, float* y);

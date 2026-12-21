@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 7
+#define LLM_CUDA_ABI_VERSION 8
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -52,6 +52,12 @@ LLM_CUDA_API int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim,
  * functions, rules and messages as llm_kv_cache in c_api.h. write takes HOST rows
  * [T, n_kv_heads*head_dim]: they are checked, copied to a device buffer, then written with
  * the engine's device-to-device copy. read copies filled positions back to the host. */
+/* Attention (D25 15): q, out [T, n_heads*head_dim]; k, v [>= start_pos+T, n_kv_heads*head_dim]
+ * (only the first start_pos+T rows are copied and read). The CPU op's checks and messages.
+ * out may equal q: then the kernel runs in place on the device too. */
+LLM_CUDA_API int llm_cuda_attention(const float* q, const float* k, const float* v, int T, int start_pos,
+                                    int n_heads, int n_kv_heads, int head_dim, float* out);
+
 /* exp_rn (D25), the softmax's exp: y[i] = exp_rn(x[i]), n elements. */
 LLM_CUDA_API int llm_cuda_exp(const float* x, int64_t n, float* y);
 
@@ -72,6 +78,10 @@ LLM_CUDA_API int llm_cuda_kv_cache_length(const llm_cuda_kv_cache* cache); /* -1
 LLM_CUDA_API int64_t llm_cuda_kv_cache_bytes(const llm_cuda_kv_cache* cache); /* -1 for NULL */
 LLM_CUDA_API int llm_cuda_kv_cache_read(const llm_cuda_kv_cache* cache, int layer, int start_pos, int n,
                                         float* k_out, float* v_out);
+/* Attention over one layer of the GPU cache, as the engine will run it: k and v are the
+ * cache's own device memory. Needs start_pos + T <= the cache's length. */
+LLM_CUDA_API int llm_cuda_kv_cache_attention(const llm_cuda_kv_cache* cache, int layer, const float* q, int T,
+                                             int start_pos, int n_heads, float* out);
 
 #ifdef __cplusplus
 }

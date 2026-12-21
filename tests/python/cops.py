@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 7  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 8  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -66,6 +66,8 @@ class CudaOps:
         lib.llm_cuda_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
         lib.llm_cuda_rope_apply.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
         lib.llm_cuda_exp.argtypes = [_F32, ctypes.c_int64, _F32]
+        lib.llm_cuda_attention.argtypes = [_F32, _F32, _F32, _c_int, _c_int, _c_int, _c_int, _c_int, _F32]
+        lib.llm_cuda_kv_cache_attention.argtypes = [ctypes.c_void_p, _c_int, _F32, _c_int, _c_int, _c_int, _F32]
         _pi64 = ctypes.POINTER(ctypes.c_int64)
         lib.llm_cuda_exp_sweep.argtypes = [ctypes.c_uint32, ctypes.c_uint32, _pi64, ctypes.POINTER(ctypes.c_double),
                                            ctypes.POINTER(ctypes.c_uint32), _pi64]
@@ -132,6 +134,26 @@ class CudaOps:
         T, head_dim = out.shape[0], cos.shape[1]
         assert out.shape == (T, n_heads * head_dim) and cos.shape == sin.shape == (T, head_dim)
         self._check(self.lib.llm_cuda_rope_apply(out, T, n_heads, head_dim, cos, sin))
+        return out
+
+    def attention(self, q: np.ndarray, k: np.ndarray, v: np.ndarray, start_pos: int, n_heads: int,
+                  n_kv_heads: int, inplace: bool = False) -> np.ndarray:
+        """As Ops.attention. inplace=True passes out == q (q is then overwritten)."""
+        q = np.ascontiguousarray(q, dtype=np.float32)
+        T = q.shape[0]
+        head_dim = q.shape[1] // n_heads
+        k = np.ascontiguousarray(k, dtype=np.float32).reshape(-1, n_kv_heads * head_dim)
+        v = np.ascontiguousarray(v, dtype=np.float32).reshape(-1, n_kv_heads * head_dim)
+        assert q.shape == (T, n_heads * head_dim) and k.shape == v.shape and k.shape[0] >= start_pos + T
+        out = q if inplace else np.empty_like(q)
+        self._check(self.lib.llm_cuda_attention(q, k, v, T, start_pos, n_heads, n_kv_heads, head_dim, out))
+        return out
+
+    def cache_attention(self, cache: "KVCache", layer: int, q: np.ndarray, start_pos: int, n_heads: int) -> np.ndarray:
+        """Attention over one layer of a GPU KV cache (CudaOps.kv_cache), reading its device memory."""
+        q = np.ascontiguousarray(q, dtype=np.float32)
+        out = np.empty_like(q)
+        self._check(self.lib.llm_cuda_kv_cache_attention(cache.handle, layer, q, q.shape[0], start_pos, n_heads, out))
         return out
 
     def exp(self, x: np.ndarray) -> np.ndarray:

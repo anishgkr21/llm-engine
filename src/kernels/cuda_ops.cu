@@ -30,7 +30,9 @@ constexpr int kWarp = 32;
 constexpr int kMatmulThreads = 256;  // 8 warps per block, so 8 outputs per block
 constexpr int kMatmulMaxT = 65535;   // gridDim.y limit
 constexpr int kRopeThreads = 256;
-constexpr int kSweepBlocks = 2048;  // the exp sweep's grid: 2048 x 256 threads, each a strided share
+constexpr int kSweepBlocks = 2048;
+constexpr int kAttnWarps = 4;        // warps per attention block, one (row, head) each
+constexpr int kAttnMaxCtx = 2048;    // scores in shared memory: 4 * 2048 floats = 32 KB per block  // the exp sweep's grid: 2048 x 256 threads, each a strided share
 
 // One block per token. The block's threads copy the row together: thread i copies
 // elements i, i + 256, i + 512, ... Neighbouring threads touch neighbouring addresses,
@@ -183,6 +185,74 @@ __global__ void exp_sweep_kernel(uint32_t first, int64_t count, double* max_err,
   not_cr[tid] = bad;
 }
 
+// Naive attention: one warp per (query row t, head h), 4 warps per block (D25 15).
+// Warp w = t * n_heads + h; query head h reads KV head h / (n_heads / n_kv_heads). Row t
+// sits at position start_pos + t and sees keys 0 .. n_keys - 1, n_keys = start_pos + t + 1:
+// the causal mask is the loop bound, so no later key is ever read. Each warp keeps its
+// scores, then its weights, in its own slice of shared memory (start_pos + T floats).
+// 1. Scores: for each key j the lanes split q.k_j over d (fma, stride 32), the shuffle tree
+//    adds the 32 partial sums (as in matmul), and lane 0 stores fl(dot * scale).
+// 2. Max over the scores: each lane over its strided j, then a butterfly (xor) max, so every
+//    lane ends with it. Exact.
+// 3. Weights e_j = exp_rn(fl(s_j - max)), stored over the scores; each lane sums its own
+//    strided j from 0, then the tree; lane 0's total is broadcast.
+// 4. Output: lane l owns d = l, l + 32, ...: A_d = fma(e_j, v_jd, A_d) over j in order (the
+//    32 lanes read one V row together: coalesced), then out_d = fl(A_d / sum).
+// Every operation is round-to-nearest, so tools/attention_fp32_model.py repeats the result
+// bit for bit. In place (out == q) is safe: a warp reads only its own q slice, in step 1,
+// before it writes the same slice in step 4. So q and out carry no __restrict__.
+__global__ void attention_kernel(const float* q, const float* __restrict__ k, const float* __restrict__ v,
+                                 int T, int start_pos, int n_heads, int n_kv_heads, int head_dim, float scale,
+                                 float* out) {
+  extern __shared__ float smem[];
+  const int lane = threadIdx.x % kWarp;
+  const int warp_in_block = threadIdx.x / kWarp;
+  const int64_t w = static_cast<int64_t>(blockIdx.x) * kAttnWarps + warp_in_block;
+  if (w >= static_cast<int64_t>(T) * n_heads) return;  // whole warps only
+  const int t = static_cast<int>(w / n_heads);
+  const int h = static_cast<int>(w % n_heads);
+  const int g = h / (n_heads / n_kv_heads);
+  const int n_keys = start_pos + t + 1;
+  const int64_t kv_row = static_cast<int64_t>(n_kv_heads) * head_dim;
+  const float* qv = q + w * head_dim;
+  const float* kb = k + static_cast<int64_t>(g) * head_dim;
+  const float* vb = v + static_cast<int64_t>(g) * head_dim;
+  float* s = smem + static_cast<int64_t>(warp_in_block) * (start_pos + T);
+
+  for (int j = 0; j < n_keys; ++j) {
+    const float* kj = kb + j * kv_row;
+    float acc = 0.0f;
+    for (int d = lane; d < head_dim; d += kWarp) acc = __fmaf_rn(qv[d], kj[d], acc);
+    for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+      acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, offset));
+    }
+    if (lane == 0) s[j] = __fmul_rn(acc, scale);
+  }
+  __syncwarp();  // lane 0's stores are visible to the whole warp
+
+  float m = -INFINITY;
+  for (int j = lane; j < n_keys; j += kWarp) m = fmaxf(m, s[j]);
+  for (int offset = kWarp / 2; offset > 0; offset /= 2) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, offset));
+
+  float sum = 0.0f;
+  for (int j = lane; j < n_keys; j += kWarp) {
+    const float e = exp_rn(__fsub_rn(s[j], m));
+    s[j] = e;
+    sum = __fadd_rn(sum, e);
+  }
+  for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+    sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffu, sum, offset));
+  }
+  sum = __shfl_sync(0xffffffffu, sum, 0);
+  __syncwarp();  // every lane's weights are visible to the whole warp
+
+  for (int d = lane; d < head_dim; d += kWarp) {
+    float acc = 0.0f;
+    for (int j = 0; j < n_keys; ++j) acc = __fmaf_rn(s[j], vb[j * kv_row + d], acc);
+    out[w * head_dim + d] = __fdiv_rn(acc, sum);
+  }
+}
+
 }  // namespace
 
 void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
@@ -262,6 +332,22 @@ ExpSweep exp_rn_sweep(uint32_t first_bits, uint32_t last_bits) {
     s.not_correctly_rounded += static_cast<int64_t>(bad[t]);
   }
   return s;
+}
+
+void attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads, int n_kv_heads,
+               int head_dim, float* out) {
+  llm::cpu::check_attention(q, k, v, T, start_pos, n_heads, n_kv_heads, head_dim, out);  // the CPU's messages
+  require(static_cast<int64_t>(start_pos) + T <= kAttnMaxCtx,
+          "attention: start_pos + T must be at most 2048 on the GPU (scores are kept in shared memory)");
+  if (T == 0) return;
+  const int64_t warps = static_cast<int64_t>(T) * n_heads;
+  const int64_t blocks = (warps + kAttnWarps - 1) / kAttnWarps;
+  require(blocks <= 2147483647, "attention: too many rows for one launch");
+  const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
+  const std::size_t smem = static_cast<std::size_t>(kAttnWarps) * (start_pos + T) * sizeof(float);
+  attention_kernel<<<static_cast<unsigned int>(blocks), kAttnWarps * kWarp, smem>>>(
+      q, k, v, T, start_pos, n_heads, n_kv_heads, head_dim, scale, out);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {

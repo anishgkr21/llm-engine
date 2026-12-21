@@ -153,6 +153,41 @@ int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim, const float*
   });
 }
 
+namespace {
+
+// Runs llm::cuda::attention on host q with k, v already on the device; out may equal q.
+void attention_on_device(const float* q, const float* d_k, const float* d_v, int T, int start_pos, int n_heads,
+                         int n_kv_heads, int head_dim, float* out) {
+  const std::size_t bytes = static_cast<std::size_t>(T) * n_heads * head_dim * sizeof(float);
+  llm::DeviceBuffer d_q = to_device(q, bytes);
+  llm::DeviceBuffer d_out;
+  float* dst = d_q.as<float>();  // out == q on the host: in place on the device too
+  if (out != q) {
+    d_out = llm::DeviceBuffer(bytes);
+    dst = d_out.as<float>();
+  }
+  llm::cuda::attention(d_q.as<const float>(), d_k, d_v, T, start_pos, n_heads, n_kv_heads, head_dim, dst);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  CUDA_CHECK(cudaMemcpy(out, dst, bytes, cudaMemcpyDeviceToHost));
+}
+
+}  // namespace
+
+int llm_cuda_attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
+                       int n_kv_heads, int head_dim, float* out) {
+  return guarded([&] {
+    llm::cpu::check_attention(q, k, v, T, start_pos, n_heads, n_kv_heads, head_dim, out);
+    if (static_cast<int64_t>(start_pos) + T > 2048) {
+      throw std::invalid_argument("attention: start_pos + T must be at most 2048 on the GPU (scores are kept in shared memory)");
+    }
+    if (T == 0) return;
+    const std::size_t kv_bytes = static_cast<std::size_t>(start_pos + T) * n_kv_heads * head_dim * sizeof(float);
+    const llm::DeviceBuffer d_k = to_device(k, kv_bytes), d_v = to_device(v, kv_bytes);
+    attention_on_device(q, d_k.as<const float>(), d_v.as<const float>(), T, start_pos, n_heads, n_kv_heads, head_dim,
+                        out);
+  });
+}
+
 int llm_cuda_exp(const float* x, int64_t n, float* y) {
   return guarded([&] {
     if (!(n >= 0)) throw std::invalid_argument("exp_rn: need n >= 0");
@@ -214,6 +249,23 @@ int llm_cuda_kv_cache_length(const llm_cuda_kv_cache* cache) { return cache ? ca
 
 int64_t llm_cuda_kv_cache_bytes(const llm_cuda_kv_cache* cache) {
   return cache ? static_cast<int64_t>(cache->cache.bytes()) : -1;
+}
+
+int llm_cuda_kv_cache_attention(const llm_cuda_kv_cache* cache, int layer, const float* q, int T, int start_pos,
+                                int n_heads, float* out) {
+  return guarded([&] {
+    if (!cache) throw std::invalid_argument("kv_cache: null handle");
+    const llm::DeviceKVCache& c = cache->cache;
+    if (static_cast<int64_t>(start_pos) + T > c.length()) {
+      throw std::invalid_argument("attention: keys up to position " + std::to_string(start_pos + T - 1) +
+                                  " are not in the cache (length " + std::to_string(c.length()) + ")");
+    }
+    const float* d_k = c.k(layer, 0);  // checks the layer
+    const float* d_v = c.v(layer, 0);
+    llm::cpu::check_attention(q, d_k, d_v, T, start_pos, n_heads, c.n_kv_heads(), c.head_dim(), out);
+    if (T == 0) return;
+    attention_on_device(q, d_k, d_v, T, start_pos, n_heads, c.n_kv_heads(), c.head_dim(), out);
+  });
 }
 
 int llm_cuda_kv_cache_read(const llm_cuda_kv_cache* cache, int layer, int start_pos, int n, float* k_out,

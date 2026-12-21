@@ -85,6 +85,11 @@ void check_rope(const float* x, int T, int n_heads, int head_dim, const float* c
 void attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
                int n_kv_heads, int head_dim, float* out);
 
+// The argument checks attention() runs, on their own (as check_matmul): the GPU op runs
+// them too, so the messages stay identical. Pointers are only compared, never read.
+void check_attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
+                     int n_kv_heads, int head_dim, const float* out);
+
 // OpenMP thread control (no-ops returning 1 when built without OpenMP).
 void set_num_threads(int n);
 int max_threads();

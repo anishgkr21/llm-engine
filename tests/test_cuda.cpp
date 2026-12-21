@@ -497,6 +497,112 @@ TEST(cuda_exp_rejects_bad_arguments) {
   llm::cuda::exp_rn(nullptr, 0, nullptr);  // n == 0: no launch
 }
 
+// Host copy of the attention kernel's arithmetic (D25 15), as tools/attention_fp32_model.py:
+// scores through 32 lanes and the shuffle tree, max, exp_rn_host, the lane sum and tree,
+// a sequential fma over the keys, one division.
+static std::vector<float> attention_host(const std::vector<float>& q, const std::vector<float>& k,
+                                         const std::vector<float>& v, int T, int start_pos, int n_heads,
+                                         int n_kv, int hd) {
+  auto tree = [](std::vector<float> lanes) {
+    for (int off = 16; off > 0; off /= 2) {
+      for (int i = 0; i < off; ++i) lanes[i] = lanes[i] + lanes[i + off];
+    }
+    return lanes[0];
+  };
+  const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(hd)));
+  const int group = n_heads / n_kv;
+  std::vector<float> out(static_cast<std::size_t>(T) * n_heads * hd);
+  for (int t = 0; t < T; ++t) {
+    const int n = start_pos + t + 1;
+    for (int h = 0; h < n_heads; ++h) {
+      const float* qv = &q[(static_cast<std::size_t>(t) * n_heads + h) * hd];
+      const std::size_t g = static_cast<std::size_t>(h / group) * hd;
+      std::vector<float> e(n);
+      float m = -INFINITY;
+      for (int j = 0; j < n; ++j) {
+        std::vector<float> lanes(32, 0.0f);
+        for (int d = 0; d < hd; ++d) lanes[d % 32] = std::fma(qv[d], k[static_cast<std::size_t>(j) * n_kv * hd + g + d], lanes[d % 32]);
+        e[j] = tree(lanes) * scale;
+        m = std::fmax(m, e[j]);
+      }
+      std::vector<float> lanes(32, 0.0f);
+      for (int j = 0; j < n; ++j) {
+        e[j] = exp_rn_host(e[j] - m);
+        lanes[j % 32] = lanes[j % 32] + e[j];
+      }
+      const float sum = tree(lanes);
+      for (int d = 0; d < hd; ++d) {
+        float acc = 0.0f;
+        for (int j = 0; j < n; ++j) acc = std::fma(e[j], v[static_cast<std::size_t>(j) * n_kv * hd + g + d], acc);
+        out[(static_cast<std::size_t>(t) * n_heads + h) * hd + d] = acc / sum;
+      }
+    }
+  }
+  return out;
+}
+
+// llm::cuda::attention equals its host copy bit for bit: head_dim 40 (lanes 8..31 have one
+// element, the rest two), GQA 4/2, a prefill chunk at start_pos 2 (6 warps: the second
+// block is partly used); in place; and reading k, v from a DeviceKVCache layer. A loose
+// sanity check against the CPU op too. Also runs under compute-sanitizer.
+TEST(cuda_attention_matches_host_model_bitwise) {
+  const int T = 3, start = 2, nh = 4, nkv = 2, hd = 40, n_ctx = start + T;
+  std::vector<float> q(static_cast<std::size_t>(T) * nh * hd), k(static_cast<std::size_t>(n_ctx) * nkv * hd), v(k.size());
+  for (std::size_t i = 0; i < q.size(); ++i) q[i] = std::sin(0.71f * static_cast<float>(i)) * 2.0f;
+  for (std::size_t i = 0; i < k.size(); ++i) {
+    k[i] = std::cos(0.43f * static_cast<float>(i)) * 2.0f;
+    v[i] = std::sin(0.29f * static_cast<float>(i) + 1.0f);
+  }
+  const std::vector<float> want = attention_host(q, k, v, T, start, nh, nkv, hd);
+  std::vector<float> cpu(q.size());
+  llm::cpu::attention(q.data(), k.data(), v.data(), T, start, nh, nkv, hd, cpu.data());
+  try {
+    llm::DeviceBuffer d_q = upload(q), d_k = upload(k), d_v = upload(v), d_out(q.size() * sizeof(float));
+    llm::cuda::attention(d_q.as<const float>(), d_k.as<const float>(), d_v.as<const float>(), T, start, nh, nkv, hd,
+                         d_out.as<float>());
+    const std::vector<float> got = download<float>(d_out);
+    CHECK(std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0);
+    float worst = 0.0f, scale = 0.0f;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      worst = std::max(worst, std::fabs(got[i] - cpu[i]));
+      scale = std::max(scale, std::fabs(cpu[i]));
+    }
+    CHECK(worst <= 1e-5f * scale);
+    // In place: out == q.
+    llm::cuda::attention(d_q.as<const float>(), d_k.as<const float>(), d_v.as<const float>(), T, start, nh, nkv, hd,
+                         d_q.as<float>());
+    const std::vector<float> in_place = download<float>(d_q);
+    CHECK(std::memcmp(in_place.data(), want.data(), want.size() * sizeof(float)) == 0);
+    // From the GPU cache: layer 1 of a 2-layer cache holds k and v.
+    llm::DeviceKVCache cache(2, 16, nkv, hd);
+    cache.write(0, 0, n_ctx, d_v.as<const float>(), d_k.as<const float>());
+    cache.write(1, 0, n_ctx, d_k.as<const float>(), d_v.as<const float>());
+    cache.advance(n_ctx);
+    llm::DeviceBuffer d_q2 = upload(q);
+    llm::cuda::attention(d_q2.as<const float>(), cache.k(1, 0), cache.v(1, 0), T, start, nh, nkv, hd, d_out.as<float>());
+    const std::vector<float> cached = download<float>(d_out);
+    CHECK(std::memcmp(cached.data(), want.data(), want.size() * sizeof(float)) == 0);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+    CHECK(false);
+  }
+}
+
+TEST(cuda_attention_rejects_bad_arguments) {
+  float buf[8] = {};
+  int threw = 0;
+  try { llm::cuda::attention(buf, buf, buf, -1, 0, 1, 1, 2, buf); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::attention(buf, buf, buf, 1, 0, 3, 2, 2, buf); } catch (const std::invalid_argument& e) {
+    threw += contains(e.what(), "not a multiple") ? 1 : 0;
+  }
+  try { llm::cuda::attention(buf, nullptr, buf, 1, 0, 1, 1, 2, buf); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::attention(buf, buf, buf, 2, 2047, 1, 1, 2, buf); } catch (const std::invalid_argument& e) {
+    threw += contains(e.what(), "at most 2048") ? 1 : 0;  // nothing is launched or read
+  }
+  CHECK(threw == 4);
+  llm::cuda::attention(nullptr, nullptr, nullptr, 0, 5, 1, 1, 2, nullptr);  // T == 0: no launch
+}
+
 // llm::DeviceKVCache against llm::KVCache (D25 14b): the same writes from device rows read
 // back bit-identical, and the same bad calls throw the same messages. Also under memcheck.
 TEST(cuda_kv_cache_matches_cpu_cache) {

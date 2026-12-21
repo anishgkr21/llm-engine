@@ -213,15 +213,20 @@ int thread_id() {
 
 }  // namespace
 
-void attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
-               int n_kv_heads, int head_dim, float* out) {
+void check_attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
+                     int n_kv_heads, int head_dim, const float* out) {
   require(T >= 0 && start_pos >= 0, "attention: need T >= 0, start_pos >= 0");
   require(n_heads > 0 && n_kv_heads > 0 && head_dim > 0, "attention: dimensions must be positive");
   require(n_heads % n_kv_heads == 0, "attention: n_heads=" + std::to_string(n_heads) +
                                          " is not a multiple of n_kv_heads=" +
                                          std::to_string(n_kv_heads));
+  require((q && k && v && out) || T == 0, "attention: null pointer");
+}
+
+void attention(const float* q, const float* k, const float* v, int T, int start_pos, int n_heads,
+               int n_kv_heads, int head_dim, float* out) {
+  check_attention(q, k, v, T, start_pos, n_heads, n_kv_heads, head_dim, out);
   if (T == 0) return;
-  require(q && k && v && out, "attention: null pointer");
 
   const int group = n_heads / n_kv_heads;  // query heads per KV head
   const int n_ctx = start_pos + T;         // largest number of keys any query sees

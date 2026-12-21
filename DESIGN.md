@@ -787,3 +787,43 @@ Plan approved 2026-12-21:
 - **Reported, not gated:**
   - err/ref against the CPU op and against HF (outputs can cancel, as in matmul);
   - max error / allowed per layer.
+
+**15. Implementation (after the derivation above was committed in `9bc1608`).**
+- **Kernel:** `attention_kernel` in `src/kernels/cuda_ops.cu`, exactly the six steps above.
+  - 128 threads per block; dynamic shared memory of 4·(start_pos + T) floats.
+  - The 1/√head_dim scale is computed on the host as `float(1.0 / sqrt(double(head_dim)))`.
+  - The max uses `fmaxf` with a butterfly (`__shfl_xor_sync`), so every lane has it. The sum's total is broadcast from lane 0 with `__shfl_sync`.
+  - `__syncwarp()` follows lane 0's score stores and the lanes' weight stores, before other lanes read them.
+- **Checks:** `llm::cpu::check_attention` holds the CPU op's argument checks, shared as with matmul and RoPE. The GPU adds start_pos + T ≤ 2048.
+- **Reading the KV cache:** the kernel takes one layer's device pointers, `DeviceKVCache::k(layer, 0)` and `v(layer, 0)`.
+- **Bridge:**
+  - `llm_cuda_attention` takes host arrays. It runs the checks first, then copies only the start_pos + T rows the kernel reads.
+  - `llm_cuda_kv_cache_attention` runs over one layer of a GPU cache and requires start_pos + T ≤ the cache's length.
+  - ABI version 8.
+- **Model** (`tools/attention_fp32_model.py`):
+  - `model_attention` vectorizes over rows (in chunks) and heads. Each row stops at its own key count, which the model masks rather than relying on zeros, so NaN in later keys can't leak in.
+  - `allowed_error` computes the bound above in float64.
+  - **Model tests** (`tests/python/test_attention_model.py`, fast):
+    - the model equals a separately written scalar version, every fma rounded from exact rationals (head_dim 40, 8 and 70; GQA; start_pos 0, 2 and 33);
+    - row and head selection give the same bits;
+    - a poisoned last key changes only the last row;
+    - the model is within the bound of the CPU op on the CPU attention test's cases, and the bound is under 1e-3 of the output scale, so it is not vacuous.
+  - **Cost:** on the dev PC the model and the bound together take 14 s for all 16 Llama layers (every row and head) and 21 s for TinyLlama's 22. So the real test checks every element and samples nothing. Kaggle's CPU time is not yet measured.
+- **CUDA tests** (`tests/python/test_cuda_attention.py`):
+  - **Random:** the CPU test's 8 cases, plus head_dim 40, a single key, a decode at position 2047 (2048 keys) and a 64-row prefill. Both rules on every element. Report: `cuda_attention_random_vs_cpu.txt`.
+  - **Causality:** NaN rows past start_pos + T are never copied or read. A poisoned last key changes only the last row. Every row computed alone at its position (decode) equals that row of the prefill.
+  - **In place** (out == q) and repeatability.
+  - **The GPU cache:** attention read from a GPU cache layer equals the plain call, and keys past the cache's length are rejected.
+  - **Bad arguments:** the CPU's codes and messages, plus the 2048 limit.
+  - **Real activations (slow + cuda):** every layer of both models, the engine's way. HF's post-RoPE K and V go into the GPU cache, then HF's q_rope runs through cache attention. Both rules on every element. err/ref against the CPU op and against HF's attention output. Report: `cuda_attention_real_*`.
+  - **C++:**
+    - `cuda_attention_matches_host_model_bitwise`: a host copy with `std::fma` and `exp_rn_host`, head_dim 40, GQA 4/2, start_pos 2. Also in place, from a `DeviceKVCache` layer, and a loose sanity check against the CPU op.
+    - `cuda_attention_rejects_bad_arguments`.
+
+    Both run under compute-sanitizer.
+- **Checked on the dev PC:**
+  - The C++ host copy equals the Python model bit for bit (480 outputs).
+  - The CPU attention tests pass unchanged after the `check_attention` refactor.
+  - Every CUDA test path passed with a stand-in GPU (the model), and a flipped bit stops rule 1.
+  - The stand-in's numbers are the model's, not the GPU's, and are not recorded.
+  - The kernel type-checks against a CUDA shim with g++. **nvcc has not compiled it yet.**
