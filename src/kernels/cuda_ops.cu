@@ -25,6 +25,7 @@ constexpr int kElementwiseThreads = 256;
 constexpr int kWarp = 32;
 constexpr int kMatmulThreads = 256;  // 8 warps per block, so 8 outputs per block
 constexpr int kMatmulMaxT = 65535;   // gridDim.y limit
+constexpr int kRopeThreads = 256;
 
 // One block per token. The block's threads copy the row together: thread i copies
 // elements i, i + 256, i + 512, ... Neighbouring threads touch neighbouring addresses,
@@ -117,6 +118,29 @@ __global__ void matmul_kernel(const float* __restrict__ x, const float* __restri
   if (lane == 0) y[static_cast<int64_t>(blockIdx.y) * out + o] = acc;
 }
 
+// RoPE: one thread per rotated pair (t, h, i), i < head_dim/2 (D25). The thread reads
+// a = x[i] and b = x[i + half] of its (t, h) row and writes both rotated values, so no
+// other thread touches them and in place is safe. Consecutive threads take consecutive
+// i, so a warp reads 32 consecutive floats of each half (coalesced).
+// The arithmetic is the CPU op's, which is HF's: two products, each rounded, then one
+// rounded sum. Written with __fmul_rn/__fadd_rn because nvcc would otherwise contract
+// a*c + (-b)*s into an fma (one rounding fewer), giving different bits from the CPU op.
+// The intrinsics are never contracted. Negating b is exact.
+__global__ void rope_kernel(float* x, int n_heads, int half, int64_t n, const float* __restrict__ cos,
+                            const float* __restrict__ sin) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  const int i = static_cast<int>(idx % half);
+  const int64_t row = idx / half;                    // t * n_heads + h
+  const int64_t t = row / n_heads;
+  float* v = x + row * 2 * half;
+  const float* c = cos + t * 2 * half;
+  const float* s = sin + t * 2 * half;
+  const float a = v[i], b = v[i + half];
+  v[i] = __fadd_rn(__fmul_rn(a, c[i]), __fmul_rn(-b, s[i]));
+  v[i + half] = __fadd_rn(__fmul_rn(b, c[i + half]), __fmul_rn(a, s[i + half]));
+}
+
 }  // namespace
 
 void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
@@ -157,6 +181,17 @@ void matmul(const float* x, const float* W, int T, int in, int out, float* y) {
   const dim3 grid(static_cast<unsigned int>((out + outputs_per_block - 1) / outputs_per_block),
                   static_cast<unsigned int>(T));
   matmul_kernel<<<grid, kMatmulThreads>>>(x, W, in, out, y);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
+  llm::cpu::check_rope(x, T, n_heads, head_dim, cos, sin);  // the CPU op's checks and messages
+  if (T == 0) return;
+  const int half = head_dim / 2;
+  const int64_t n = static_cast<int64_t>(T) * n_heads * half;
+  const int64_t blocks = (n + kRopeThreads - 1) / kRopeThreads;
+  require(blocks <= 2147483647, "rope_apply: too many elements for one launch");
+  rope_kernel<<<static_cast<unsigned int>(blocks), kRopeThreads>>>(x, n_heads, half, n, cos, sin);
   CUDA_CHECK(cudaGetLastError());
 }
 

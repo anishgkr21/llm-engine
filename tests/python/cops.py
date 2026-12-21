@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 4  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 5  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -64,6 +64,7 @@ class CudaOps:
         lib.llm_cuda_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
         lib.llm_cuda_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
         lib.llm_cuda_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
+        lib.llm_cuda_rope_apply.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
         if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
             raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
         self.lib = lib
@@ -110,6 +111,16 @@ class CudaOps:
         y = np.empty((x.shape[0], W.shape[0]), dtype=np.float32)
         self._check(self.lib.llm_cuda_matmul(x, W, x.shape[0], x.shape[1], W.shape[0], y))
         return y
+
+    def rope_apply(self, x: np.ndarray, n_heads: int, cos: np.ndarray, sin: np.ndarray) -> np.ndarray:
+        """x [T, n_heads * head_dim] -> rotated copy, as Ops.rope_apply."""
+        out = np.array(x, dtype=np.float32, order="C", copy=True)
+        cos = np.ascontiguousarray(cos, dtype=np.float32)
+        sin = np.ascontiguousarray(sin, dtype=np.float32)
+        T, head_dim = out.shape[0], cos.shape[1]
+        assert out.shape == (T, n_heads * head_dim) and cos.shape == sin.shape == (T, head_dim)
+        self._check(self.lib.llm_cuda_rope_apply(out, T, n_heads, head_dim, cos, sin))
+        return out
 
 
 def cuda_exe(name: str) -> Path:

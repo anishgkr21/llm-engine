@@ -49,4 +49,12 @@ void silu_mul(const float* gate, const float* up, int64_t n, float* out);
 // T must be at most 65535 (the grid's y limit).
 void matmul(const float* x, const float* W, int T, int in, int out, float* y);
 
+// RoPE, in place, as llm::cpu::rope_apply (D25):
+//   x: [T, n_heads, head_dim]   cos, sin: [T, head_dim], rows for positions
+//   start_pos .. start_pos+T-1 (from llm::cpu::rope_cos_sin, computed on the host).
+// Dims i and i + head_dim/2 form a pair: x[i]*cos - x[i+half]*sin, x[i+half]*cos + x[i]*sin,
+// each product rounded, then the sum: the CPU op's fp32 arithmetic, so the result is
+// bit-identical to it. Argument checks and messages are llm::cpu::check_rope's.
+void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin);
+
 }  // namespace llm::cuda

@@ -634,3 +634,36 @@ Approved 2026-12-21, before anything was measured: warp per output with the shuf
     - The cancelling random case reaches 8.7e+07, as designed. That is why err/ref is not a gate for matmul.
   - **Time:** the two real-activation tests took 481.5 s of the 581.44 s pytest run, nearly all of it the host-side model. If GPU runs become too slow, the first lever is fewer sampled columns, not a weaker rule.
   - **Every other report** is byte-identical to `498fedf`'s, apart from the environment and the weight-upload rate.
+
+### D25. CUDA attention and the pieces it needs (14: RoPE, KV cache, exp; 15: attention)
+Plan approved 2026-12-21:
+- **Order:**
+  - Batch 14: RoPE, the GPU KV cache and our own exp, one commit each, checked in one T4 run.
+  - Batch 15: the naive attention kernel alone.
+- **Attention's derived bound** is written here before batch 15's T4 run.
+
+**14a. RoPE kernel.**
+- **Design:**
+  - One thread per rotated pair (t, h, i), i < head_dim/2. The thread reads x[i] and x[i+half] and writes both, so in place is safe.
+  - Consecutive threads take consecutive i, so reads are coalesced.
+  - cos/sin are the CPU's table (`rope_cos_sin`, computed on the host as in D12). They are not computed with the device's `cosf`/`sinf`, which are not correctly rounded: at position ~2000 one ULP of the angle is ~1e-4 (D12).
+  - The engine will upload the table for all 2048 positions once (1 MB for head_dim 64) when the GPU forward pass is built. The bridge copies the rows each call needs.
+- **Arithmetic:**
+  - It is the CPU op's, which is HF's: `__fadd_rn(__fmul_rn(a, c), __fmul_rn(-b, s))`.
+  - The intrinsics matter here. By default nvcc contracts `a*c + (-b)*s` into `fma(a, c, -b*s)`, which skips one rounding and gives different bits. The `_rn` intrinsics are never contracted.
+- **Checks:** `llm::cpu::check_rope` holds the argument checks, shared with the GPU op so both give the same messages.
+- **Rule (approved, set before measuring): bit-identical to the CPU op given the same cos/sin, on every element; no tolerance.**
+  - The CPU op is already an exact fp32 description of the kernel: two rounded products and one rounded sum per output, with no order to choose. So no separate model and no bound are needed.
+  - Any difference is a bug, and we stop.
+  - Also checked: with HF's cos/sin the GPU is bit-identical to HF (the CPU op is, D12).
+  - Reported, not gated: err/ref against HF with our own cos/sin.
+- **Tests** (`tests/python/test_cuda_rope.py`):
+  - **Random cases:** Llama's q and k head counts, decode steps, positions up to 2047, and head_dim 2, 96 and 128. Some shapes leave the last 256-thread block partly used.
+  - **Special values** (NaN matches NaN; the payload is not modelled).
+  - **Decode rows** equal prefill rows.
+  - **HF's cos/sin** against `apply_rotary_pos_emb`.
+  - **Bad arguments** give the CPU's return codes and messages.
+  - **Real activations:** every layer's q and k of both models. Reports: `cuda_rope_random_vs_cpu.txt`, `cuda_rope_real_*`.
+  - **C++:** `cuda_rope_matches_cpu_bitwise` (positions 2000–2002, Llama 3 scaling, specials, head_dim 64 and 2) and `cuda_rope_rejects_bad_arguments`, under compute-sanitizer.
+- **Bridge:** `llm_cuda_rope_apply`, ABI version 5.
+- **Checked on the dev PC:** every test path ran with a stand-in GPU (the CPU op) and passed. A flipped bit stops the random test. The stand-in's numbers are not measurements. nvcc has not compiled the kernel yet.

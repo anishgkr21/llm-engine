@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 4
+#define LLM_CUDA_ABI_VERSION 5
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -41,6 +41,12 @@ LLM_CUDA_API int llm_cuda_silu_mul(const float* gate, const float* up, int64_t n
 /* y = x * W^T: x [T, in], W [out, in], y [T, out]. The CPU op's argument checks and
  * messages (y must not overlap x), run on the host pointers before anything is copied. */
 LLM_CUDA_API int llm_cuda_matmul(const float* x, const float* W, int T, int in, int out, float* y);
+
+/* RoPE in place: x [T, n_heads, head_dim] is rotated with cos, sin [T, head_dim]. The CPU
+ * op's checks and messages, on the host pointers. cos and sin are copied to the device
+ * with x, so the kernel reads exactly the host's bits. */
+LLM_CUDA_API int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos,
+                                     const float* sin);
 
 #ifdef __cplusplus
 }

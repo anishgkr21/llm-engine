@@ -174,10 +174,14 @@ void rope_cos_sin(const float* inv_freq, int head_dim, int start_pos, int T, flo
   }
 }
 
-void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
+void check_rope(const float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
   require(head_dim > 0 && head_dim % 2 == 0, "rope_apply: head_dim must be positive and even");
   require(T >= 0 && n_heads > 0, "rope_apply: need T >= 0, n_heads > 0");
   require((x && cos && sin) || T == 0, "rope_apply: null pointer");
+}
+
+void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
+  check_rope(x, T, n_heads, head_dim, cos, sin);
   const int half = head_dim / 2;
   for (int t = 0; t < T; ++t) {
     const float* c = cos + static_cast<size_t>(t) * head_dim;

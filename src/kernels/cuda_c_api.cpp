@@ -133,4 +133,19 @@ int llm_cuda_matmul(const float* x, const float* W, int T, int in, int out, floa
   });
 }
 
+int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {
+  return guarded([&] {
+    llm::cpu::check_rope(x, T, n_heads, head_dim, cos, sin);
+    if (T == 0) return;
+    const std::size_t x_bytes = static_cast<std::size_t>(T) * n_heads * head_dim * sizeof(float);
+    const std::size_t cs_bytes = static_cast<std::size_t>(T) * head_dim * sizeof(float);
+    llm::DeviceBuffer d_x = to_device(x, x_bytes);
+    const llm::DeviceBuffer d_cos = to_device(cos, cs_bytes);
+    const llm::DeviceBuffer d_sin = to_device(sin, cs_bytes);
+    llm::cuda::rope_apply(d_x.as<float>(), T, n_heads, head_dim, d_cos.as<const float>(), d_sin.as<const float>());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(x, d_x.get(), x_bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
 }  // extern "C"

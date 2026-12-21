@@ -377,6 +377,53 @@ TEST(cuda_matmul_rejects_bad_arguments) {
   llm::cuda::matmul(buf, buf, 0, 4, 1, buf + 8);  // T == 0: no launch
 }
 
+// llm::cuda::rope_apply against llm::cpu::rope_apply: bit-identical, no tolerance (D25).
+// Positions 2000..2002 with Llama 3 scaling (large angles), 5 heads of 64, plus a run
+// with head_dim 2, the smallest pair. T * n_heads * 32 = 480 is not a multiple of 256,
+// so the last block is partly used. Also runs under compute-sanitizer.
+TEST(cuda_rope_matches_cpu_bitwise) {
+  for (const int head_dim : {64, 2}) {
+    const int T = 3, n_heads = 5, start = 2000;
+    std::vector<float> inv(head_dim / 2), cos(static_cast<std::size_t>(T) * head_dim), sin(cos.size());
+    llm::cpu::rope_inv_freq(head_dim, 500000.0f, llm::cpu::kRopeLlama3, 32.0f, 1.0f, 4.0f, 8192, inv.data());
+    llm::cpu::rope_cos_sin(inv.data(), head_dim, start, T, cos.data(), sin.data());
+    std::vector<float> x(static_cast<std::size_t>(T) * n_heads * head_dim);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37f * static_cast<float>(i)) * 3.0f;
+    x[1] = INFINITY;  // special values go through the same arithmetic
+    x[2] = NAN;
+    x[3] = -0.0f;
+    x[4] = 3e38f;
+    std::vector<float> want = x;
+    llm::cpu::rope_apply(want.data(), T, n_heads, head_dim, cos.data(), sin.data());
+    try {
+      llm::DeviceBuffer d_x = upload(x), d_cos = upload(cos), d_sin = upload(sin);
+      llm::cuda::rope_apply(d_x.as<float>(), T, n_heads, head_dim, d_cos.as<const float>(), d_sin.as<const float>());
+      const std::vector<float> got = download<float>(d_x);
+      bool same = true;  // bits, except that any NaN matches any NaN (the payload is not modelled)
+      for (std::size_t i = 0; i < got.size(); ++i) {
+        same = same && ((std::isnan(got[i]) && std::isnan(want[i])) ||
+                        std::memcmp(&got[i], &want[i], sizeof(float)) == 0);
+      }
+      CHECK(same);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "    %s\n", e.what());
+      CHECK(false);
+    }
+  }
+}
+
+TEST(cuda_rope_rejects_bad_arguments) {
+  float buf[8] = {};
+  int threw = 0;
+  try { llm::cuda::rope_apply(buf, 1, 1, 3, buf, buf); } catch (const std::invalid_argument& e) {
+    threw += contains(e.what(), "head_dim must be positive and even") ? 1 : 0;
+  }
+  try { llm::cuda::rope_apply(buf, -1, 1, 2, buf, buf); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::rope_apply(buf, 1, 1, 2, nullptr, buf); } catch (const std::invalid_argument&) { ++threw; }
+  CHECK(threw == 3);
+  llm::cuda::rope_apply(nullptr, 0, 1, 2, nullptr, nullptr);  // T == 0: no launch
+}
+
 // llm::cuda::silu_mul against llm::cpu::silu_mul within the D23 bound (4 ULP for
 // |gate| <= 20), out of place and into gate's buffer. Also runs under compute-sanitizer.
 TEST(cuda_silu_mul_matches_cpu_within_bound) {

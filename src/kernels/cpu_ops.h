@@ -66,6 +66,10 @@ void rope_cos_sin(const float* inv_freq, int head_dim, int start_pos, int T, flo
 // i + head_dim/2 form a pair. cos/sin: [T, head_dim] from rope_cos_sin.
 void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin);
 
+// The argument checks rope_apply() runs, on their own (as check_matmul): the GPU op runs
+// them too, so the messages stay identical. Pointers are only compared, never read.
+void check_rope(const float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin);
+
 // ---- Attention (DESIGN.md D10, D11, D14)
 
 // Causal grouped-query attention, as HF's eager attention with repeat_kv:
