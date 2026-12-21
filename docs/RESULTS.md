@@ -313,6 +313,8 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 16) | 16 run, 0 failed; 0 errors, 0 bytes leaked | D24 | 2026-12-21, `1b711f1` |
 | `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 17) | 223 passed, 0 failed, 71 deselected, in 577.68 s | D25 | 2026-12-21, `5a37dfb` |
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 17) | 21 run, 0 failed; 0 errors, 0 bytes leaked | D25 | 2026-12-21, `5a37dfb` |
+| `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 18) | 233 passed, 0 failed, 71 deselected, in 621.10 s | D25 | 2026-12-21, `c680dda` |
+| `run_cuda_tests` under `compute-sanitizer` memcheck (section 18) | 23 run, 0 failed; 0 errors, 0 bytes leaked | D25 | 2026-12-21, `c680dda` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -713,13 +715,104 @@ One run of `run.sh fast` with `LLM_CUDA=1` at **`5a37dfb`** on 2026-12-21, 17:54
 
 **Other reports:** byte-identical to section 16's, except `environment.txt` and `gpu_weights_*` (load-time upload rate: Llama 1.073 s).
 
+## 18. CUDA: Kaggle T4 session at `c680dda` (15 naive attention)
+
+One run of `run.sh fast` with `LLM_CUDA=1` at **`c680dda`** on 2026-12-21, 18:44:41 UTC (`run_20261221T184441Z_fast.log`; it created the venv). Everything is in `kaggle_runs/2026-12-21_c680dda/` (git-ignored). *Machine:* as in section 13. This is the first nvcc build of the attention kernel (D25 15).
+
+| Result | Value |
+|---|---|
+| Build | fresh configure; 39/39 targets, no warnings |
+| CTest | `unit_tests`, `cuda_tests` passed; the launch check passed on both T4s |
+| `run_cuda_tests` under memcheck | 23 tests, 0 failed; 0 errors; 0 bytes leaked |
+| pytest, `-m "not slow or cuda"` | **233 passed**, 0 failed, 71 deselected, in 621.10 s |
+| `wrapt` messages | 1, while the venv was created |
+
+**Attention equals its fp32 model bit for bit:** `bits_off_model` is 0 on every element of all 12 random cases and of every real layer (16 Llama, 22 TinyLlama; every row and every head). Every element is within D25's derived bound of the CPU op, which was written before the kernel existed (`9bc1608`). The C++ tests `cuda_attention_matches_host_model_bitwise` and `cuda_attention_rejects_bad_arguments` passed under memcheck. Causality, decode = prefill, in place, reading from the GPU KV cache, and bad arguments all passed.
+
+**Test time:**
+- `test_attention_real_activations` took 18.96 s for Llama and 21.91 s for TinyLlama. That is the fp32 model and the bound on Kaggle's CPU, on every element.
+- The random test took 10.68 s.
+
+*Random cases* (`cuda_attention_random_vs_cpu.txt`):
+
+| Case | bits off model | max err / allowed | err/ref vs CPU |
+|---|---|---|---|
+| prefill T7 32/8/64 | 0 | 0.0435 | 7.510e-08 |
+| decode pos50 32/8/64 | 0 | 0.0349 | 2.387e-07 |
+| chunk pos20 T5 32/8/64 | 0 | 0.0497 | 1.931e-07 |
+| MHA 8/8/32 | 0 | 0.0519 | 1.118e-07 |
+| MQA 8/1/32 | 0 | 0.0780 | 1.330e-07 |
+| tinyllama 32/4/64 | 0 | 0.0507 | 2.370e-07 |
+| long pos2000 T48 32/8/64 | 0 | 0.0034 | 1.569e-06 |
+| peaky scores x4 32/8/64 | 0 | 0.0489 | 1.452e-06 |
+| hd40 GQA 4/2 T3 pos2 | 0 | 0.0417 | 1.207e-07 |
+| single key 1/1/64 | 0 | 0.0000 | 0.000e+00 |
+| decode pos2047 32/8/64 | 0 | 0.0018 | 1.153e-06 |
+| prefill T64 32/8/64 | 0 | 0.0513 | 1.600e-07 |
+
+*Real activations, every layer* (`cuda_attention_real_*`). HF's post-RoPE K and V are written into the GPU KV cache, and HF's `q_rope` runs through attention read from the cache. err/ref vs HF is against HF's attention output (the o_proj input).
+
+Llama 3.2 1B (T = 92):
+
+| Layer | bits off model | max err / allowed | err/ref vs CPU | err/ref vs HF |
+|---|---|---|---|---|
+| `layer00.attn` | 0 | 0.0862 | 2.493e-07 | 6.232e-07 |
+| `layer01.attn` | 0 | 0.0822 | 2.910e-07 | 9.457e-07 |
+| `layer02.attn` | 0 | 0.0779 | 2.250e-07 | 7.873e-07 |
+| `layer03.attn` | 0 | 0.0987 | 3.063e-07 | 9.627e-07 |
+| `layer04.attn` | 0 | 0.1000 | 3.946e-07 | 1.139e-06 |
+| `layer05.attn` | 0 | 0.1165 | 2.297e-07 | 4.947e-07 |
+| `layer06.attn` | 0 | 0.0819 | 6.305e-07 | 7.657e-07 |
+| `layer07.attn` | 0 | 0.0920 | 3.282e-07 | 6.564e-07 |
+| `layer08.attn` | 0 | 0.1056 | 3.213e-07 | 7.115e-07 |
+| `layer09.attn` | 0 | 0.0739 | 2.373e-07 | 6.329e-07 |
+| `layer10.attn` | 0 | 0.1512 | 2.987e-07 | 5.792e-07 |
+| `layer11.attn` | 0 | 0.0852 | 2.524e-07 | 6.361e-07 |
+| `layer12.attn` | 0 | 0.0916 | 2.132e-07 | 7.216e-07 |
+| `layer13.attn` | 0 | 0.0872 | 5.049e-07 | 1.104e-06 |
+| `layer14.attn` | 0 | 0.0856 | 2.997e-07 | 5.643e-07 |
+| `layer15.attn` | 0 | 0.0960 | 1.574e-07 | 5.245e-07 |
+
+TinyLlama 1.1B (T = 101):
+
+| Layer | bits off model | max err / allowed | err/ref vs CPU | err/ref vs HF |
+|---|---|---|---|---|
+| `layer00.attn` | 0 | 0.1423 | 1.885e-07 | 7.068e-07 |
+| `layer01.attn` | 0 | 0.0731 | 2.769e-07 | 7.691e-07 |
+| `layer02.attn` | 0 | 0.0647 | 1.940e-07 | 5.336e-07 |
+| `layer03.attn` | 0 | 0.1087 | 1.583e-07 | 3.957e-07 |
+| `layer04.attn` | 0 | 0.1053 | 1.482e-07 | 3.704e-07 |
+| `layer05.attn` | 0 | 0.0966 | 1.524e-07 | 2.540e-07 |
+| `layer06.attn` | 0 | 0.0842 | 3.048e-07 | 5.081e-07 |
+| `layer07.attn` | 0 | 0.1135 | 4.053e-07 | 4.729e-07 |
+| `layer08.attn` | 0 | 0.1020 | 2.695e-07 | 8.854e-07 |
+| `layer09.attn` | 0 | 0.1096 | 2.455e-07 | 5.524e-07 |
+| `layer10.attn` | 0 | 0.0922 | 2.568e-07 | 4.435e-07 |
+| `layer11.attn` | 0 | 0.0957 | 2.096e-07 | 6.289e-07 |
+| `layer12.attn` | 0 | 0.1007 | 2.569e-07 | 5.994e-07 |
+| `layer13.attn` | 0 | 0.0945 | 2.697e-07 | 6.294e-07 |
+| `layer14.attn` | 0 | 0.0980 | 2.216e-07 | 3.989e-07 |
+| `layer15.attn` | 0 | 0.1155 | 2.087e-07 | 4.435e-07 |
+| `layer16.attn` | 0 | 0.1167 | 3.355e-07 | 4.474e-07 |
+| `layer17.attn` | 0 | 0.1209 | 2.056e-07 | 5.755e-07 |
+| `layer18.attn` | 0 | 0.1317 | 2.589e-07 | 4.237e-07 |
+| `layer19.attn` | 0 | 0.1062 | 3.338e-07 | 4.615e-07 |
+| `layer20.attn` | 0 | 0.1278 | 1.983e-07 | 4.958e-07 |
+| `layer21.attn` | 0 | 0.0908 | 2.037e-07 | 3.346e-07 |
+
+- **Margin to the bound.** Every real layer is between 0.065 and 0.151 of its bound: median 0.089 for Llama and 0.104 for TinyLlama. The worst are Llama `layer10` at 0.1512 and TinyLlama `layer00` at 0.1423. The random cases are at most 0.078, and the long contexts are far lower (0.0034 at position 2000, 0.0018 at 2047): the weighted-V term γ_n grows with the key count, but the actual error does not.
+- **Against the CPU op:** worst err/ref 6.305e-07 (Llama `layer06`) and 4.053e-07 (TinyLlama `layer07`).
+- **Against HF:** worst err/ref 1.139e-06 (Llama `layer04`) and 8.854e-07 (TinyLlama `layer08`). The CPU op against HF on the same inputs was 1.1e-6 and 8.5e-7 (D14), so the GPU sits about as far from HF as the CPU op does.
+- **Bit for bit, the random rows equal the model's dev-PC predictions.** The ratios and err/ref values in the random table are exactly those the fp32 model gave against the CPU op on the dev PC before this run. That follows from rule 1: when the GPU equals the model bit for bit, any comparison gives the model's numbers.
+- **Other reports:** byte-identical to section 17's, except `environment.txt` and `gpu_weights_*` (load-time upload rate: Llama 1.125 s).
+
 ## Not yet measured
 
 - **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
 - **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
 - **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
-- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). So does the naive matmul (D24, section 16). RoPE and the GPU KV cache are bit-identical to the CPU ops, and `exp_rn` equals its model with a worst error of 0.94 ULP over every float in [−104, 88.72] (D25, section 17). No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
+- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). So does the naive matmul (D24, section 16). RoPE and the GPU KV cache are bit-identical to the CPU ops, and `exp_rn` equals its model with a worst error of 0.94 ULP over every float in [−104, 88.72] (D25, section 17). The naive attention kernel equals its fp32 model bit for bit and is within its derived bound on every element, at most 0.151 of it on real layers (D25, section 18). Every naive Phase 1 kernel now has a GPU version; the GPU forward pass that chains them does not exist yet. No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.

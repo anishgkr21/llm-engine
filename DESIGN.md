@@ -808,7 +808,7 @@ Plan approved 2026-12-21:
     - row and head selection give the same bits;
     - a poisoned last key changes only the last row;
     - the model is within the bound of the CPU op on the CPU attention test's cases, and the bound is under 1e-3 of the output scale, so it is not vacuous.
-  - **Cost:** on the dev PC the model and the bound together take 14 s for all 16 Llama layers (every row and head) and 21 s for TinyLlama's 22. So the real test checks every element and samples nothing. Kaggle's CPU time is not yet measured.
+  - **Cost:** on the dev PC the model and the bound together take 14 s for all 16 Llama layers (every row and head) and 21 s for TinyLlama's 22. So the real test checks every element and samples nothing. On Kaggle the whole real test took 18.96 s and 21.91 s (`c680dda`).
 - **CUDA tests** (`tests/python/test_cuda_attention.py`):
   - **Random:** the CPU test's 8 cases, plus head_dim 40, a single key, a decode at position 2047 (2048 keys) and a 64-row prefill. Both rules on every element. Report: `cuda_attention_random_vs_cpu.txt`.
   - **Causality:** NaN rows past start_pos + T are never copied or read. A poisoned last key changes only the last row. Every row computed alone at its position (decode) equals that row of the prefill.
@@ -827,3 +827,18 @@ Plan approved 2026-12-21:
   - Every CUDA test path passed with a stand-in GPU (the model), and a flipped bit stops rule 1.
   - The stand-in's numbers are the model's, not the GPU's, and are not recorded.
   - The kernel type-checks against a CUDA shim with g++. **nvcc has not compiled it yet.**
+
+**Status: T4 run at `c680dda` (2026-12-21), batch 15 passed.** This was the first nvcc build of the attention kernel. Clean build. `run_cuda_tests` under memcheck ran 23 tests, 0 failed, with 0 errors and 0 bytes leaked. pytest gave **233 passed**, 0 failed (RESULTS section 18).
+- **Rule 1 held everywhere:** `bits_off_model` is 0 on every element of the 12 random cases and of all 38 real layers (16 Llama, 22 TinyLlama; every row and head), and in the C++ test.
+- **Rule 2 held with a wide margin:**
+  - Real layers are between 0.065 and 0.151 of the bound (Llama median 0.089, worst `layer10`; TinyLlama median 0.104, worst `layer00` at 0.142).
+  - Random cases are at most 0.078.
+  - Long contexts are far lower (0.0034 at position 2000, 0.0018 at 2047). The γ_n of the weighted-V sum is a worst case that grows with the key count; the measured error does not grow with it.
+- **err/ref (reported, not gated):**
+  - Against the CPU op: at most 6.3e-07 (Llama) and 4.1e-07 (TinyLlama).
+  - Against HF's attention output: at most 1.14e-06 and 8.9e-07, about where the CPU op itself sits against HF (1.1e-6 and 8.5e-7, D14).
+- **What this closes:** every naive Phase 1 kernel now has a GPU version that is bit-identical to an fp32 model (or, for embedding, RoPE and the cache, to the CPU op) and within a bound set before measuring:
+  - embedding, RMSNorm, matmul, RoPE, SiLU-multiply, exp and attention;
+  - plus the GPU KV cache.
+
+  The GPU forward pass that chains them is not built yet, and no GPU speed has been measured.
