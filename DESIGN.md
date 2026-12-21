@@ -742,8 +742,48 @@ Plan approved 2026-12-21:
 - **RoPE:** bit-identical to the CPU op in all 10 random cases and in every real q and k (32 Llama, 44 TinyLlama). With HF's cos/sin it is bit-identical to HF. err/ref against HF with our cos/sin is at most 1.68e-07.
 - **KV cache:** every read is bit-identical to the CPU cache and to HF's cache, and every rejection matches.
 - **exp_rn:**
-  - **Rule 1:** `bits_off_model` is 0 on all 8,000,020 values tried.
+  - **Rule 1:** `bits_off_model` is 0 on all 7,000,020 values tried.
   - **Rule 2, exhaustive:** max **0.9371 ULP** over the 1,120,927,745 floats in [−104, 0] (worst at x = −5.89112), and 0.9386 over [0, 88.72283]. The derived bound was 1.4873, so the measured worst case is 63% of it.
-  - **Where the analysis was loose:** the bound adds every source at its own worst r. On real data they don't all peak together, and the Horner term assumes every rounding is a full ½ ULP in the same direction.
-  - 0.45% of results are not correctly rounded, which is about what a < 1 ULP function gives.
+  - **Where the analysis was loose:** the bound adds every source at its own worst r, and the Horner term assumes every rounding is a full ½ ULP in the same direction. No input has all of them at once.
+  - 0.45% of results are not correctly rounded (reported, not gated).
 - **Matmul:** the massive-activation explanation of Llama `layer01.down`'s k_eff is confirmed (see D24).
+
+**15. Naive attention kernel: design and derived bound (written 2026-12-21, before any attention code or measurement).**
+- **Kernel:** one warp per (query row t, head h), 4 warps per block.
+  - Query head h reads KV head g = h / (n_heads / n_kv_heads), as on the CPU.
+  - Row t sees keys 0 .. n_t − 1, with n_t = start_pos + t + 1. The causal mask is the loop bound, so later keys are never read.
+  - Each warp keeps its n_t scores in shared memory (4 · (start_pos + T) floats per block). This requires start_pos + T ≤ 2048, the cache's limit: 32 KB per block.
+- **The kernel's steps,** each a round-to-nearest fp32 operation:
+  1. **Score:** s_j = fl(dot_j · c), where c = fl(1/√head_dim) is computed on the host (exactly 0.125 for head_dim 64). dot_j is q·k_j summed as in matmul: lane l does `__fmaf_rn` over d = l, l+32, … in order, then the 5-level `__shfl_down_sync` tree.
+  2. **Max:** m = max_j s_j. Each lane takes the `fmaxf` of its strided j, then a 5-level `__shfl_xor_sync` max. This step is exact.
+  3. **Weights:** e_j = exp_rn(fl(s_j − m)), with exp_rn from 14c.
+  4. **Sum:** S is the sum of the e_j. Lane l adds e_l, e_{l+32}, … in order, starting from 0 (so the first add is exact), then the shuffle tree.
+  5. **Weighted sum of V:** lane l, for each d = l, l+32, …, computes A_d with `__fmaf_rn(e_j, v_jd, A_d)` for j = 0 .. n_t − 1 in order, starting from 0.
+  6. **Output:** out_d = fl(A_d / S) (`__fdiv_rn`).
+- **Rule 1:** bit for bit equal to an fp32 model of steps 1–6 (`tools/attention_fp32_model.py`).
+- **Rule 2:** every element is within a derived bound of the CPU op (which sums in double; D14).
+
+**The bound.** Let u = 2^−24 and γ_n = nu/(1 − nu). Write s_j* for the exact scores of the fp32 inputs, s_j* = (q·k_j)/√head_dim, with D_j = Σ_d |q_d k_jd| and m* = max_j s_j*. The exact weights are w_j = exp(s_j* − m*), with W = Σ_j w_j ≥ 1. The softmax weights are P_j = w_j/W and the exact output is y_d = Σ_j P_j v_jd. All error terms are first order, with second-order terms absorbed by using γ.
+1. **Scores.** The dot product has n1 = ⌈head_dim/32⌉ + 5 roundings (D24). The multiply by c adds one, and c is within (1 + u)(1 + 2^−53) of 1/√head_dim, which counts as one more.
+   - So |ŝ_j − s_j*| ≤ δ_j := γ_{n1+2} · D_j/√head_dim.
+   - Let Δ := max_j δ_j. Then the computed max satisfies |m̂ − m*| ≤ Δ.
+2. **Exponent arguments.** x̂_j = fl(ŝ_j − m̂) = (s_j* − m*) + (ŝ_j − s_j*) − (m̂ − m*) + (rounding).
+   - The term (m̂ − m*) is the same for every j. It multiplies every e_j by the same factor, which cancels between A and S, so it is left out.
+   - What remains: |error_j| ≤ a_j := δ_j + u(1 + u)(|s_j* − m*| + δ_j + Δ).
+3. **exp.** exp_rn is within E = 1.4873 ULP (14c), which for a normal result is a relative error of at most 2Eu, since ulp(y)/y ≤ 2^−23. Together with step 2, ê_j = κ·w_j(1 + ρ_j) + τ_j, where:
+   - κ is the common factor from step 2;
+   - |ρ_j| ≤ r_j := (1 + 2Eu)·expm1(a_j) + 2Eu;
+   - τ_j covers subnormal results, with |τ_j| ≤ E·2^−149.
+4. **Sum.** All terms are positive, and each passes through at most n2 = ⌈n_t/32⌉ + 5 roundings. So Ŝ = κW(1 + σ), with |σ| ≤ σ_max := (1 + Σ_j P_j r_j)(1 + γ_{n2}) − 1 + n_t·E·2^−149·e^Δ.
+5. **Weighted sum of V.** It is sequential over j: term j passes through at most n_t roundings. So |Â_d − Σ_j ê_j v_jd| ≤ γ_{n_t} Σ_j ê_j |v_jd|. Dividing by κW:
+   - Â_d/(κW) = y_d + ν_d;
+   - |ν_d| ≤ ν_max,d := Σ_j P_j |v_jd| (r_j + γ_{n_t}(1 + r_j)) + (1 + γ_{n_t})·E·2^−149·e^Δ · Σ_j |v_jd|.
+6. **Division.** out_d = (y_d + ν_d)/(1 + σ) · (1 + ε) with |ε| ≤ u, so
+
+       |out_d − y_d| ≤ (ν_max,d (1 + u) + |y_d| (u + σ_max)) / (1 − σ_max).
+
+   The test compares with the CPU op rather than the exact y_d. The CPU op is within ½ ULP of y_d plus a double-precision error far below that, so, as in D24, the test allows that bound + ulp(y_cpu). The test computes every quantity above in float64 from the fp32 inputs.
+- **What dominates in practice.** Score errors enter the exponent: a_j ≈ γ_9·D_j/8 at head_dim 64. With real q and k this can reach about 1e-5, far above the output's own ULP. That is why the bound is not a ULP count and why HF's fp32 attention is 2.4e-6 from exact on peaky scores (D14). The weighted-V term γ_{n_t} grows with the context: 1.2e-4 at 2048 keys in the worst case.
+- **Reported, not gated:**
+  - err/ref against the CPU op and against HF (outputs can cancel, as in matmul);
+  - max error / allowed per layer.
