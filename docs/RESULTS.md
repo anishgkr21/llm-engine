@@ -305,6 +305,8 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | Full Python suite on Linux (Kaggle CPU, section 12) | 211 passed, 3 skipped, 0 failed, in 3017.63 s (50 min 17 s) | D20 | 2026-12-18, `0c5b1ac` |
 | `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 13) | 176 passed, 0 skipped, 71 deselected, in 94.72 s | D22 | 2026-12-19, `fe52e5b` |
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 13) | 10 run, 0 failed; 0 errors, 0 bytes leaked | D22 | 2026-12-19, `fe52e5b` |
+| `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 14) | 184 passed, **1 failed** (RMSNorm bound, D23), 71 deselected, in 111.15 s | D23 | 2026-12-19, `f1e7a38` |
+| `run_cuda_tests` under `compute-sanitizer` memcheck (section 14) | 14 run, 0 failed; 0 errors, 0 bytes leaked | D23 | 2026-12-19, `f1e7a38` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -417,13 +419,46 @@ Run of `run.sh fast` with `LLM_CUDA=1` at **`fe52e5b`**, 2026-12-19 15:57–16:0
   - Memory clock: CUDA 5001000 kHz vs nvidia-smi's maximum of 5001 MHz. The two sources agree on the clock that the computed 320.1 GB/s peak uses.
 - **Sitecustomize:** 1 `wrapt` message, printed while the venv was being created, the same as section 11.
 
+## 14. CUDA: Kaggle T4 session at `f1e7a38` (12a RMSNorm, 12b SiLU-multiply)
+
+Run of `run.sh fast` with `LLM_CUDA=1` at **`f1e7a38`**, 2026-12-19 16:17–16:19 UTC (D23). Values are from the log (`run_20261219T161712Z_fast.log`) and reports in `kaggle_runs/2026-12-19_f1e7a38/` (git-ignored). That folder also holds a copy of the `fe52e5b` log, byte-identical to the one in section 13. *Machine:* as in section 13 (two Tesla T4s, driver 580.178.04, nvcc 13.0.88, g++ 13.3.0, Xeon @ 2.00 GHz, Python 3.13.16). The session's venv was reused, so no `wrapt` message was printed.
+
+| Result | Value |
+|---|---|
+| Build (first nvcc build of 12a and 12b) | fresh configure; 38/38 targets, no warnings or errors |
+| CTest | `unit_tests` passed (0.12 s); `cuda_tests` passed (0.72 s) |
+| `run_cuda_tests` under memcheck (`--leak-check full`) | 14 tests, 0 failed; **LEAK SUMMARY: 0 bytes leaked in 0 allocations; ERROR SUMMARY: 0 errors** |
+| pytest, `-m "not slow or cuda"` | **184 passed, 1 failed**, 71 deselected (256 collected), in 111.15 s |
+| **Failure** | `test_rmsnorm_real_activations[TinyLlama-1.1B-Chat-v1.0]`: **`layer06.attn_norm` at 5 ULP from the CPU op, against the approved bound of 4** (err/ref 1.397e-07, within the 1e-6 bound). The bound was not changed; the analysis is in D23 |
+
+*RMSNorm (`cuda_rmsnorm_*.txt`), GPU against the CPU op.* Bound (D23): ≤ 4 ULP and err/ref ≤ 1e-6 on every element.
+
+| Input | Norms | Max ULP vs CPU | Worst err/ref vs CPU | Worst err/ref vs HF | Result |
+|---|---|---|---|---|---|
+| Random: the CPU test's 9 cases plus dims 7, 255, 256, 257 at T = 1 and 92 | 17 cases | 3 (`[5, 2048] outliers`, `[92, 255]`, `[92, 256]`, `[92, 257]`) | 1.454e-07 (`[92, 257]`) | n/a | pass; GPU ≤ 3 ULP from exact float64, CPU 0 ULP in every case |
+| Llama 3.2 1B, paragraph T = 92, HF's captured inputs | 33 | 3 (every norm) | 1.713e-07 (`layer15.attn_norm`) | 2.470e-07 (`layer02.attn_norm`) | pass |
+| TinyLlama, paragraph T = 101, HF's captured inputs | 45 | **5 (`layer06.attn_norm`)**; 4 (`layer05.ffn_norm`); 3 for the other 43 | 2.188e-07 (`layer02.attn_norm`) | 2.794e-07 (`layer06.attn_norm`) | **fail** (1 norm) |
+
+The tests that RMSNorm is bit-identical on repeated runs, that a row computed alone (decode) equals the same row in a batch of 92 (prefill), that in place equals out of place, and that bad arguments are rejected all passed.
+
+*SiLU-multiply (`cuda_silu_mul_*.txt`), GPU against the CPU op.* The ULP bound applies where |gate| ≤ 20 and gate is 0 or normal (D23); err/ref ≤ 1e-6 applies everywhere.
+
+| Input | Max ULP, \|gate\| ≤ 20 | Max ULP outside that domain | Worst err/ref vs CPU | Result |
+|---|---|---|---|---|
+| Random: the CPU test's gates (20,011), uniform [−20, 20] (50,000), n = 1, 257, 92 × 8192 | 3 | 2645 (the CPU test's gates beyond ±88, where fp32 `expf` overflows; D13, D23) | 9.183e-08 | pass |
+| Llama 3.2 1B, every layer's `mlp_act`, T = 92 | 3 | 1 (`layer15`) | 1.341e-07 (`layer02`) | pass; largest \|gate\| 26.967 |
+| TinyLlama, every layer's `mlp_act`, T = 101 | 3 | 0 | 1.119e-07 (`layer04`) | pass; largest \|gate\| 20.419 |
+
+- GPU vs exact float64 inside the ULP domain: at most 3 ULP in every SiLU case. Worst err/ref against HF's `mlp_act`: 1.341e-07 (Llama), 1.109e-07 (TinyLlama).
+- The special-value test (all 81 pairs, bit-identical to the fp32 expression) and the aliasing tests passed.
+
 ## Not yet measured
 
 - **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
 - **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
 - **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
-- **CUDA kernels:** the launch check (D21) and the embedding lookup (D22, bit-identical to the CPU; section 13). No arithmetic kernel yet, and no GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
+- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm misses its approved bound on one real TinyLlama norm (5 ULP against 4), so it is not done yet. No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.

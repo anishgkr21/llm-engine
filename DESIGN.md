@@ -492,3 +492,41 @@ Approved 2026-12-19, with the bound below, before anything was measured.
   - The C++ host files compile against the stub header.
   - The SiLU test logic was checked against the numpy float32 stand-in, as above.
   - **The kernels have not been compiled with nvcc or run;** the next T4 run is their first.
+- **Status: T4 run at `f1e7a38` (2026-12-19, fast with `LLM_CUDA=1`; RESULTS section 14). RMSNorm missed its bound once.**
+  - **Build and tests:** fresh configure, no warnings. `run_cuda_tests` under memcheck: 14 tests, 0 errors, 0 bytes leaked. pytest: **184 passed, 1 failed**.
+  - **SiLU-multiply passed everywhere:** at most 3 ULP from the CPU op inside the ULP domain, on random inputs and on every real `mlp_act`. Worst err/ref 1.341e-07.
+  - **RMSNorm:** the random cases, and all 33 Llama norms, were at most 3 ULP. Of the 45 TinyLlama norms, 43 were at 3 ULP, `layer05.ffn_norm` was at exactly 4, and **`layer06.attn_norm` was at 5 ULP against the approved 4**. Its err/ref was 1.397e-07, well inside 1e-6.
+  - **The bound has not been changed** (the D13 rule). The test fails at `f1e7a38`.
+- **Why it missed (analysis, 2026-12-21).**
+  - **What could not be checked.**
+    - The run saved reports, not tensors.
+    - HF's captured activations differ between this PC and Kaggle's Linux machines. The CPU-op-vs-HF RMSNorm reports differ in 7 of the first 16 TinyLlama norms (dev PC `build/reports` vs `0c5b1ac`).
+    - So the failing row cannot be rebuilt here. For that element, the error split and HF's ULP on the same row are **not known**.
+    - Everything below uses `tools/rmsnorm_fp32_model.py` (report `rmsnorm_fp32_model.txt`) on this PC's HF activations: a numpy model of the kernel's arithmetic that is exact to the bit.
+  - **The model against the T4.** It reproduces all 17 rows of the T4's random-case report exactly: max ULP, err/ref, ULP vs exact, CPU vs exact. It does so with and without FMA contraction, so those rows cannot tell which one nvcc used. This is consistent with the GPU executing the model's arithmetic; it is not a bitwise check.
+  - **How the error splits.** Let y be the exact result, u = 2⁻²⁴ (fp32's unit roundoff) and m ∈ [1, 2) the mantissa of |y|. Then, in ULPs of y:
+
+    GPU − CPU = **shared** + **elem** − **cpu**
+
+    - **shared** = (inv_rms relative error) × y / ulp(y) = (inv_rms error / u) × m/2. It is one relative error per row, and counts the most for elements near the top of their binade.
+    - **elem**: the two per-element fp32 roundings. `x·inv` is at most 1 ULP of y; the final `w·()` is at most 0.5. So elem ≤ 1.5 ULP.
+    - **cpu**: the CPU op's own rounding, at most 0.5 ULP.
+
+    So **a 5-ULP element needs shared ≥ 3 ULP: an inv_rms relative error above 3u, at m close to 2.** The T4's failing row must have had one, whatever its other details.
+  - **Measured with the model:**
+    - *Unperturbed real activations* (7,581 rows): at most 3 ULP from the CPU op, including `layer06.attn_norm` and `layer05.ffn_norm`.
+    - *Activation-like rows* (each real row perturbed by a relative 1e-3 Gaussian, to sample fresh roundings): over 485,184 rows from every norm, at most 4 ULP (427 elements), with inv_rms error at most 2.95u.
+    - *`layer05.ffn_norm` ×1000* (101,000 rows): **5 ULP on 3 elements in 2 rows**. One splits as shared −3.23, elem −1.30, cpu +0.47 ULP (sum error −3.94u, inv_rms error +3.32u, m = 1.94).
+    - *`layer06.attn_norm` ×1000*: at most 4 ULP (inv_rms error up to 3.21u).
+    - In each of the 12 elements the report splits (the largest three of each sample), the shared part is 2.86–3.45 ULP and m ≥ 1.85.
+  - **HF against the same CPU op** on this PC's activations reaches **4 ULP** (5 elements: 2 TinyLlama, 3 Llama). On `layer06.attn_norm` it reaches 3. D23 based "4 ULP" on HF's 3 ULP from random inputs; on real activations HF's own fp32 RMSNorm reaches the bound itself.
+- **Worst case from an fp32 error analysis** (dim 2048, 256 threads, first order in u):
+  - **The sum of squares.** Each thread adds 8 squares by FMA, and the first FMA rounds the square, so a term passes through up to 8 roundings there. The tree adds log₂ 256 = 8 more. Every term is ≥ 0, so the sum's relative error is ≤ 16u, with no cancellation to amplify it.
+  - **inv_rms.** `/ 2048` is exact. `+ eps` adds u, giving ≤ 17u. `sqrtf` halves that and rounds: ≤ 9.5u. The division rounds again: **≤ 10.5u**.
+  - **Per element.** `x·inv` adds u, and the final `w·()` adds at most 0.5 ULP.
+  - **In ULPs.** A relative error r is at most r/u ULPs, reached when m → 2. So GPU vs exact is < 11.5 + 0.5 = 12 ULP. The CPU op adds ≤ 0.5, so **|GPU − CPU| ≤ 12 ULP** for dim 2048.
+  - **Other dims.** In general the bound is ⌊(⌈dim/256⌉ + 8 + [dim not a power of 2] + 1)/2 + 4⌋: 24 at dim 8192, 9 for dim ≤ 256 (loose there, since adding a zero in the tree is exact). It is `worst_case_ulp()` in the script.
+- **Conclusion.**
+  - **5 ULP is within what this fp32 algorithm permits** (worst case 12), and the model produces it on activation-like rows. The approved 4 came from HF's random-input measurement, not from an analysis of this kernel, and it was too tight for it.
+  - **One question is open.** Under the model, 5-ULP rows are rare: 2 in about 687,000 sampled rows. At that rate, a 5 in the T4's 7,581 rows has about a 2% chance. So either the T4 met an unlucky row, or the GPU's inv_rms is less accurate than the model's. Only a bitwise comparison of the GPU with the model on real activations, run on the T4, can tell the two apart.
+  - The next step (a new bound or a kernel change) is proposed separately and waits for approval.
