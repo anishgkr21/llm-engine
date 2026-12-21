@@ -307,6 +307,8 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 13) | 10 run, 0 failed; 0 errors, 0 bytes leaked | D22 | 2026-12-19, `fe52e5b` |
 | `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 14) | 184 passed, **1 failed** (RMSNorm bound, D23), 71 deselected, in 111.15 s | D23 | 2026-12-19, `f1e7a38` |
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 14) | 14 run, 0 failed; 0 errors, 0 bytes leaked | D23 | 2026-12-19, `f1e7a38` |
+| `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 15), two runs | 189 passed, 0 failed, 0 skipped, 71 deselected, in 114.74 s and 108.16 s | D23 | 2026-12-21, `498fedf` |
+| `run_cuda_tests` under `compute-sanitizer` memcheck (section 15), two runs | 14 run, 0 failed; 0 errors, 0 bytes leaked | D23 | 2026-12-21, `498fedf` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -452,13 +454,137 @@ The tests that RMSNorm is bit-identical on repeated runs, that a row computed al
 - GPU vs exact float64 inside the ULP domain: at most 3 ULP in every SiLU case. Worst err/ref against HF's `mlp_act`: 1.341e-07 (Llama), 1.109e-07 (TinyLlama).
 - The special-value test (all 81 pairs, bit-identical to the fp32 expression) and the aliasing tests passed.
 
+## 15. CUDA: Kaggle T4 session at `498fedf` (RMSNorm bit for bit against its fp32 model)
+
+Two runs of `run.sh fast` with `LLM_CUDA=1` at **`498fedf`** in one session on 2026-12-21: 15:45:59 UTC (which created the venv) and 15:49:56 UTC (which reused it). Values are from both logs (`run_20261221T154559Z_fast.log`, `run_20261221T154956Z_fast.log`) and from the reports, which come from the **second** run (each run overwrites them). Everything is in `kaggle_runs/2026-12-21_498fedf/` (git-ignored). *Machine:* as in section 13 (two Tesla T4s, driver 580.178.04, nvcc 13.0.88, g++ 13.3.0, Xeon @ 2.00 GHz, Python 3.13.16). This is the first nvcc build of the round-to-nearest intrinsics and of the new tests (D23, decision of 2026-12-21).
+
+| Result | Run 1 (15:45) | Run 2 (15:49) |
+|---|---|---|
+| Build | fresh configure; 38/38 targets, no warnings | fresh configure; 38/38 targets, no warnings |
+| CTest | `unit_tests`, `cuda_tests` passed | `unit_tests`, `cuda_tests` passed |
+| `run_cuda_tests` under memcheck | 14 tests, 0 failed; 0 errors; 0 bytes leaked | 14 tests, 0 failed; 0 errors; 0 bytes leaked |
+| pytest, `-m "not slow or cuda"` | **189 passed**, 0 failed, 0 skipped, 71 deselected, in 114.74 s | **189 passed**, 0 failed, 0 skipped, 71 deselected, in 108.16 s |
+| `wrapt` messages | 1, while the venv was created | 0 |
+
+- **RMSNorm equals its fp32 model bit for bit:** `bits_off_model` is 0 in all 17 random cases and all 78 real norms (33 Llama, 45 TinyLlama). The C++ test `cuda_rmsnorm_matches_model_bitwise_and_cpu_within_bound` passed under memcheck in both runs.
+- **Against the CPU op, bound `worst_case_ulp(dim)`:** random cases at most 3 ULP (bound 9 to 24 by dim). Every Llama norm at 3 ULP. TinyLlama: 43 norms at 3, `layer05.ffn_norm` at 4, `layer06.attn_norm` at **5**, all under the bound of 12. Worst err/ref vs the CPU op 2.188e-07 (TinyLlama `layer02.attn_norm`).
+- **The intrinsics changed no result.** Every random case and every real norm has the same max ULP, err/ref vs the CPU op and err/ref vs HF as at `f1e7a38` (section 14), including the same 5 ULP at TinyLlama `layer06.attn_norm`. nvcc's code at `f1e7a38` already computed exactly these round-to-nearest operations.
+- **SiLU-multiply:** all three reports are byte-identical to section 14's.
+
+*Worst element of each real norm* (report section "worst element of each norm"). The columns are D23's split, in ULPs of the exact y:
+
+    GPU − CPU = shared + elem − cpu
+
+- **shared:** from the row's one inv_rms.
+- **elem:** the two per-element roundings.
+- **cpu:** the CPU op's own rounding.
+- **sum err**, **inv_rms err:** the row's relative errors, in u = 2⁻²⁴, taken from the model; the GPU's are the same, since it equals the model bit for bit.
+- **m:** the mantissa of |y|.
+- **HF vs CPU:** HF's own ULP distance from the CPU op at that element, and its maximum over that row.
+
+*TinyLlama, T = 101* (`cuda_rmsnorm_real_TinyLlama-1.1B-Chat-v1.0_paragraph_T101`):
+
+| Norm | Row, col | ULP | shared | elem | cpu | sum err | inv_rms err | m | HF vs CPU: here / row max |
+|---|---|---|---|---|---|---|---|---|---|
+| `layer00.attn_norm` | 8, 213 | 3 | +1.44 | +1.20 | -0.36 | -0.23u | -1.47u | 1.949 | 3 / 3 |
+| `layer00.ffn_norm` | 4, 387 | 3 | +1.71 | +0.85 | -0.45 | -1.54u | +1.78u | 1.920 | 3 / 3 |
+| `layer01.attn_norm` | 19, 20 | 3 | +1.64 | +0.94 | -0.43 | -0.38u | +1.66u | 1.969 | 3 / 3 |
+| `layer01.ffn_norm` | 29, 1435 | 3 | +1.34 | +1.20 | -0.46 | -1.41u | +1.35u | 1.979 | 1 / 2 |
+| `layer02.attn_norm` | 15, 964 | 3 | -1.45 | -1.10 | +0.44 | +0.46u | -1.51u | 1.932 | 0 / 2 |
+| `layer02.ffn_norm` | 19, 895 | 3 | -1.40 | -1.12 | +0.48 | +0.98u | -1.42u | 1.978 | 0 / 1 |
+| `layer03.attn_norm` | 6, 733 | 3 | +1.19 | +1.31 | -0.50 | +0.30u | -1.21u | 1.966 | 3 / 3 |
+| `layer03.ffn_norm` | 1, 0 | 3 | +1.73 | +0.96 | -0.31 | +1.08u | -1.97u | 1.750 | 1 / 2 |
+| `layer04.attn_norm` | 14, 1495 | 3 | +1.52 | +0.99 | -0.49 | -1.44u | +1.53u | 1.989 | 0 / 1 |
+| `layer04.ffn_norm` | 15, 89 | 3 | +1.52 | +1.07 | -0.41 | -1.28u | +1.63u | 1.856 | 1 / 1 |
+| `layer05.attn_norm` | 32, 86 | 3 | -1.83 | -0.90 | +0.27 | +1.48u | -1.83u | 1.994 | 3 / 3 |
+| **`layer05.ffn_norm`** | 0, 459 | **4** | +2.38 | +1.18 | -0.44 | -2.65u | +2.43u | 1.962 | 4 / 4 |
+| **`layer06.attn_norm`** | 0, 101 | **5** | +3.49 | +1.13 | -0.38 | -5.01u | +3.61u | 1.932 | 1 / 2 |
+| `layer06.ffn_norm` | 10, 310 | 3 | -1.32 | -1.23 | +0.45 | +0.05u | -1.33u | 1.975 | 3 / 3 |
+| `layer07.attn_norm` | 47, 1027 | 3 | +1.51 | +1.15 | -0.35 | +0.04u | -1.52u | 1.981 | 3 / 3 |
+| `layer07.ffn_norm` | 1, 257 | 3 | -1.43 | -1.32 | +0.25 | -0.78u | +1.50u | 1.902 | 3 / 3 |
+| `layer08.attn_norm` | 46, 117 | 3 | +1.25 | +1.33 | -0.42 | -0.93u | +1.32u | 1.898 | 3 / 3 |
+| `layer08.ffn_norm` | 13, 1297 | 3 | +1.29 | +1.25 | -0.46 | +0.95u | -1.31u | 1.967 | 1 / 2 |
+| `layer09.attn_norm` | 57, 749 | 3 | +1.28 | +1.22 | -0.50 | +0.24u | -1.37u | 1.869 | 1 / 2 |
+| `layer09.ffn_norm` | 1, 97 | 3 | +1.60 | +0.96 | -0.44 | -1.68u | +1.87u | 1.712 | 0 / 1 |
+| `layer10.attn_norm` | 48, 749 | 3 | -1.53 | -1.10 | +0.37 | -1.25u | +1.59u | 1.925 | 3 / 3 |
+| `layer10.ffn_norm` | 4, 645 | 3 | +1.43 | +1.30 | -0.27 | -0.27u | +1.46u | 1.955 | 3 / 3 |
+| `layer11.attn_norm` | 10, 134 | 3 | +1.33 | +1.28 | -0.38 | -1.31u | +1.34u | 1.995 | 3 / 3 |
+| `layer11.ffn_norm` | 11, 90 | 3 | -1.81 | -0.80 | +0.40 | -1.28u | +1.94u | 1.866 | 3 / 3 |
+| `layer12.attn_norm` | 23, 1473 | 3 | -1.54 | -1.02 | +0.44 | +0.12u | -1.55u | 1.996 | 0 / 2 |
+| `layer12.ffn_norm` | 6, 417 | 3 | -1.68 | -0.86 | +0.46 | -1.62u | +1.69u | 1.994 | 3 / 3 |
+| `layer13.attn_norm` | 0, 48 | 3 | +1.33 | +1.21 | -0.46 | -1.07u | +1.51u | 1.754 | 1 / 2 |
+| `layer13.ffn_norm` | 4, 857 | 3 | -1.58 | -1.04 | +0.39 | -1.55u | +1.60u | 1.977 | 0 / 2 |
+| `layer14.attn_norm` | 8, 127 | 3 | -1.40 | -1.17 | +0.43 | +0.51u | -1.46u | 1.928 | 3 / 3 |
+| `layer14.ffn_norm` | 0, 11 | 3 | +1.92 | +0.86 | -0.22 | -2.20u | +1.97u | 1.953 | 0 / 1 |
+| `layer15.attn_norm` | 18, 20 | 3 | -1.37 | -1.20 | +0.43 | -0.57u | +1.38u | 1.994 | 3 / 3 |
+| `layer15.ffn_norm` | 46, 5 | 3 | +1.86 | +0.97 | -0.16 | -1.42u | +2.07u | 1.799 | 1 / 2 |
+| `layer16.attn_norm` | 8, 593 | 3 | +1.39 | +1.29 | -0.32 | -1.83u | +1.42u | 1.964 | 1 / 1 |
+| `layer16.ffn_norm` | 9, 1666 | 3 | +1.26 | +1.28 | -0.46 | -0.89u | +1.30u | 1.936 | 3 / 3 |
+| `layer17.attn_norm` | 6, 90 | 3 | +1.35 | +1.24 | -0.41 | -1.82u | +1.41u | 1.916 | 1 / 2 |
+| `layer17.ffn_norm` | 26, 1212 | 3 | -1.23 | -1.32 | +0.45 | -1.11u | +1.31u | 1.880 | 3 / 3 |
+| `layer18.attn_norm` | 0, 52 | 3 | -1.48 | -1.26 | +0.26 | +1.73u | -1.56u | 1.899 | 1 / 2 |
+| `layer18.ffn_norm` | 13, 23 | 3 | +1.60 | +1.18 | -0.22 | -1.82u | +1.63u | 1.963 | 1 / 3 |
+| `layer19.attn_norm` | 1, 258 | 3 | +1.47 | +1.24 | -0.29 | -1.11u | +1.51u | 1.948 | 3 / 3 |
+| `layer19.ffn_norm` | 3, 1114 | 3 | +1.29 | +1.35 | -0.36 | +1.39u | -1.31u | 1.960 | 1 / 2 |
+| `layer20.attn_norm` | 2, 458 | 3 | +1.49 | +1.25 | -0.26 | -0.77u | +1.54u | 1.942 | 1 / 2 |
+| `layer20.ffn_norm` | 0, 768 | 3 | +1.77 | +0.76 | -0.47 | -0.27u | +1.82u | 1.948 | 3 / 3 |
+| `layer21.attn_norm` | 0, 7 | 3 | +2.04 | +0.93 | -0.03 | -1.86u | +2.17u | 1.875 | 1 / 2 |
+| `layer21.ffn_norm` | 39, 160 | 3 | +1.67 | +0.84 | -0.49 | +1.02u | -1.78u | 1.872 | 0 / 1 |
+| `final_norm` | 6, 403 | 3 | -1.77 | -0.89 | +0.34 | +1.70u | -1.80u | 1.959 | 3 / 3 |
+
+
+*Llama 3.2 1B, T = 92* (`cuda_rmsnorm_real_Llama-3.2-1B_paragraph_T92`):
+
+| Norm | Row, col | ULP | shared | elem | cpu | sum err | inv_rms err | m | HF vs CPU: here / row max |
+|---|---|---|---|---|---|---|---|---|---|
+| `layer00.attn_norm` | 5, 147 | 3 | +1.50 | +1.21 | -0.28 | +0.25u | -1.52u | 1.978 | 3 / 3 |
+| `layer00.ffn_norm` | 2, 61 | 3 | -1.81 | -1.03 | +0.16 | +0.77u | -1.83u | 1.971 | 3 / 3 |
+| `layer01.attn_norm` | 1, 1630 | 3 | +1.39 | +1.21 | -0.40 | -0.53u | +1.43u | 1.953 | 3 / 3 |
+| `layer01.ffn_norm` | 0, 1324 | 3 | -1.41 | -1.14 | +0.45 | +1.34u | -1.51u | 1.871 | 1 / 1 |
+| `layer02.attn_norm` | 18, 539 | 3 | +1.41 | +1.12 | -0.47 | -1.47u | +1.44u | 1.956 | 3 / 3 |
+| `layer02.ffn_norm` | 0, 1391 | 3 | +1.55 | +0.96 | -0.49 | -2.27u | +1.57u | 1.975 | 1 / 1 |
+| `layer03.attn_norm` | 11, 1190 | 3 | -1.34 | -1.18 | +0.48 | -0.89u | +1.39u | 1.927 | 3 / 3 |
+| `layer03.ffn_norm` | 63, 1114 | 3 | +1.43 | +1.31 | -0.26 | +1.15u | -1.45u | 1.972 | 3 / 3 |
+| `layer04.attn_norm` | 6, 106 | 3 | +2.09 | +0.66 | -0.24 | -1.21u | +2.13u | 1.959 | 1 / 2 |
+| `layer04.ffn_norm` | 6, 167 | 3 | -1.73 | -0.79 | +0.48 | -1.72u | +1.76u | 1.961 | 3 / 3 |
+| `layer05.attn_norm` | 2, 584 | 3 | +1.49 | +1.14 | -0.36 | -0.46u | +1.50u | 1.996 | 1 / 1 |
+| `layer05.ffn_norm` | 1, 89 | 3 | +1.84 | +0.84 | -0.31 | -1.34u | +2.01u | 1.831 | 3 / 3 |
+| `layer06.attn_norm` | 3, 298 | 3 | -1.31 | -1.21 | +0.48 | +0.05u | +1.33u | 1.962 | 3 / 3 |
+| `layer06.ffn_norm` | 30, 240 | 3 | +1.54 | +1.01 | -0.44 | -0.06u | +1.57u | 1.962 | 3 / 3 |
+| `layer07.attn_norm` | 3, 1712 | 3 | -1.33 | -1.29 | +0.38 | -0.59u | +1.34u | 1.989 | 3 / 3 |
+| `layer07.ffn_norm` | 1, 264 | 3 | -1.36 | -1.17 | +0.46 | -0.77u | +1.37u | 1.994 | 1 / 2 |
+| `layer08.attn_norm` | 2, 139 | 3 | -1.79 | -0.95 | +0.26 | +1.16u | -1.84u | 1.946 | 3 / 3 |
+| `layer08.ffn_norm` | 16, 246 | 3 | -1.67 | -0.86 | +0.46 | +0.82u | -1.68u | 1.996 | 0 / 2 |
+| `layer09.attn_norm` | 3, 801 | 3 | +1.50 | +1.11 | -0.40 | +0.13u | -1.51u | 1.984 | 1 / 2 |
+| `layer09.ffn_norm` | 22, 1 | 3 | +1.73 | +0.94 | -0.33 | +1.60u | -1.84u | 1.886 | 3 / 3 |
+| `layer10.attn_norm` | 44, 5 | 3 | -1.69 | -0.96 | +0.35 | -1.20u | +1.78u | 1.900 | 1 / 2 |
+| `layer10.ffn_norm` | 11, 4 | 3 | +1.86 | +0.68 | -0.46 | +1.02u | -1.87u | 1.994 | 3 / 3 |
+| `layer11.attn_norm` | 6, 750 | 3 | -1.49 | -1.15 | +0.36 | -0.34u | +1.53u | 1.953 | 3 / 3 |
+| `layer11.ffn_norm` | 8, 115 | 3 | -1.65 | -0.97 | +0.38 | -0.32u | +1.66u | 1.991 | 3 / 3 |
+| `layer12.attn_norm` | 0, 136 | 3 | +1.70 | +0.89 | -0.41 | -1.04u | +1.77u | 1.917 | 0 / 2 |
+| `layer12.ffn_norm` | 28, 289 | 3 | -1.25 | -1.37 | +0.38 | +0.07u | +1.28u | 1.954 | 3 / 3 |
+| `layer13.attn_norm` | 0, 53 | 3 | -1.55 | -1.06 | +0.40 | -0.68u | +1.58u | 1.963 | 3 / 3 |
+| `layer13.ffn_norm` | 0, 132 | 3 | -1.81 | -1.06 | +0.13 | -1.59u | +1.86u | 1.949 | 1 / 2 |
+| `layer14.attn_norm` | 56, 127 | 3 | -1.59 | -0.93 | +0.48 | -0.38u | +1.63u | 1.955 | 1 / 2 |
+| `layer14.ffn_norm` | 32, 290 | 3 | -1.58 | -1.07 | +0.35 | +1.24u | -1.63u | 1.936 | 3 / 3 |
+| `layer15.attn_norm` | 27, 1 | 3 | -1.47 | -1.11 | +0.42 | -0.43u | +1.56u | 1.885 | 1 / 1 |
+| `layer15.ffn_norm` | 13, 24 | 3 | +1.80 | +0.74 | -0.47 | -1.16u | +1.87u | 1.923 | 1 / 1 |
+| `final_norm` | 0, 791 | 3 | +1.65 | +1.09 | -0.25 | +1.03u | -1.68u | 1.968 | 0 / 1 |
+
+- **Every worst element at 3 ULP** has a shared part of 1.19 to 2.09 ULP and an elem part of 0.66 to 1.37 ULP, at m ≥ 1.71: the profile D23's analysis predicts.
+- **The two outliers are both in row 0, the BOS position.**
+  - `layer06.attn_norm` (5 ULP): the sum of squares is 5.01u off, inv_rms 3.61u.
+  - `layer05.ffn_norm` (4 ULP): HF is also 4 ULP from the CPU op at the same element.
+  - 13 of the 78 worst elements are in row 0.
+- **HF at the same elements:** 0 ULP at 11 of them, 1 at 26, 3 at 40 and 4 at 1. So HF lands within 1 ULP of the 5-ULP element (and 2 at worst on its row), while it is the one at 4 ULP on `layer05.ffn_norm`'s row 0.
+
 ## Not yet measured
 
 - **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
 - **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
 - **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
-- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm misses its approved bound on one real TinyLlama norm (5 ULP against 4), so it is not done yet. No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
+- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.

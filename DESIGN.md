@@ -529,7 +529,7 @@ Approved 2026-12-19, with the bound below, before anything was measured.
   - **Other dims.** In general the bound is ⌊(⌈dim/256⌉ + 8 + [dim not a power of 2] + 1)/2 + 4⌋: 24 at dim 8192, 9 for dim ≤ 256 (loose there, since adding a zero in the tree is exact). It is `worst_case_ulp()` in the script.
 - **Conclusion.**
   - **5 ULP is within what this fp32 algorithm permits** (worst case 12), and the model produces it on activation-like rows. The approved 4 came from HF's random-input measurement, not from an analysis of this kernel, and it was too tight for it.
-  - **One question is open.** Under the model, 5-ULP rows are rare: 2 in about 687,000 sampled rows. At that rate, a 5 in the T4's 7,581 rows has about a 2% chance. So either the T4 met an unlucky row, or the GPU's inv_rms is less accurate than the model's. Only a bitwise comparison of the GPU with the model on real activations, run on the T4, can tell the two apart.
+  - **One question is open.** Under the model, 5-ULP rows are rare: 2 in about 687,000 sampled rows. At that rate, a 5 in the T4's 7,581 rows has about a 2% chance. So either the T4 met an unlucky row, or the GPU's inv_rms is less accurate than the model's. Only a bitwise comparison of the GPU with the model on real activations, run on the T4, can tell the two apart. **Closed 2026-12-21 (status at `498fedf`, below):** the GPU equals the model bit for bit, and the row is the BOS row, whose few massive activations make large sum errors far more likely than the ~2% estimate assumed.
   - The next step (a new bound or a kernel change) is proposed separately and waits for approval.
 - **Decision (approved 2026-12-21): a bitwise model check plus the analytic bound.** This replaces the 4-ULP bound for RMSNorm. SiLU keeps 4 ULP.
   - **The kernel's arithmetic is written out.** Every fp32 operation is an explicit round-to-nearest intrinsic: `__fmaf_rn` for the sum of squares, `__fadd_rn` in the tree, `__fdiv_rn` and `__fsqrt_rn` for inv_rms, `__fmul_rn` for both scalings. The result then depends only on the source, not on nvcc's contraction or precision flags. These are the operations nvcc should already have emitted, so the accuracy is not expected to change.
@@ -550,3 +550,22 @@ Approved 2026-12-19, with the bound below, before anything was measured.
     - `test_cuda.cpp` compiles against a stub `cuda_runtime.h` with `-Wall -Wextra -Wpedantic`.
     - Every new test path was driven with a stand-in GPU that returns the model's output: all pass on the random cases and on both models' real norms. A single flipped bit fails with the "stop" message.
     - **The kernel with intrinsics has not been compiled by nvcc;** the next T4 run is its first.
+- **Status: T4 runs at `498fedf` (2026-12-21, two fast runs with `LLM_CUDA=1`; RESULTS section 15). RMSNorm is done.**
+  - **Both runs passed:** fresh configure, no warnings, memcheck 14 tests with 0 errors and 0 bytes leaked, **189 passed, 0 failed, 0 skipped**.
+  - **Bit for bit equal to the fp32 model** in all 17 random cases and all 78 real norms, and in the C++ host-model test under memcheck. So the GPU executes exactly the arithmetic the analysis describes: the stop condition did not trigger.
+  - **Within `worst_case_ulp(dim)` everywhere.** The worst is still TinyLlama `layer06.attn_norm` at 5 ULP (bound 12).
+  - **The intrinsics changed no result.** Max ULP, err/ref vs the CPU op and err/ref vs HF are identical to `f1e7a38` on every random case and every real norm, so nvcc's code there already performed these round-to-nearest operations.
+- **The open question, closed: the failing row is the BOS row.** With the GPU known to equal the model, the reports split the T4's own worst elements (every norm's, in RESULTS section 15):
+  - **`layer06.attn_norm`, row 0, col 101: 5 ULP = shared +3.49 + elem +1.13 − cpu −0.38.**
+    - The sum of squares is −5.01u off and inv_rms is +3.61u off, at m = 1.93: exactly the profile D23 required (shared ≥ 3 ULP, inv_rms error > 3u, m near 2).
+    - **HF is 1 ULP from the CPU op at that element, and 2 at most on that row.**
+  - **`layer05.ffn_norm`, row 0, col 459: 4 ULP** = shared +2.38 + elem +1.18 − cpu −0.44 (sum −2.65u, inv_rms +2.43u). **HF is also 4 ULP from the CPU op at this very element.**
+  - **The other 76 norms' worst elements:** 3 ULP each, shared 1.19–2.09, elem 0.66–1.37, m ≥ 1.71. 13 of all 78 worst elements are in row 0.
+- **Why row 0** (`tools/rmsnorm_fp32_model.py --bos-only`, report `rmsnorm_fp32_model_bos.txt`, on this PC's TinyLlama activations):
+  - **A few terms dominate.** In the BOS row the largest x² holds 63.8% of the sum of squares and the largest three hold 99.2%. In the other rows the largest holds 4.65% at the median and 25% at most (`layer06.in`; `layer05.resid_mid` is similar).
+  - **So the errors do not average out.** Every rounding on the dominant terms' path through the thread loop and the tree is about u times nearly the whole sum. Over 5,000 perturbed copies, row 0's sum error averages 1.29u (max 4.82u) against 0.60u (max 2.50u) for row 50. 13 copies of row 0 had an inv_rms error above 3u; none of row 50 did.
+  - **What that means for the ~2% estimate.** It weighted every row equally, so it underrated the BOS rows. Every norm has a BOS row; TinyLlama has 45 norms; and a 5-ULP element needs inv_rms error > 3u. So a 5 somewhere in one run is no longer surprising.
+  - **What the model was missing locally.** The T4's own row 0 of `layer06.attn_norm` (Kaggle's HF input) has a sum error of −5.01u, larger than the 4.82u seen in this PC's samples. It is a sample from the same tail.
+- **What carries over to the next kernels.**
+  - The rule "bitwise against an fp32 model, plus a bound derived for the algorithm" is the template for matmul (D24).
+  - **Real activations have structure** (massive activations in the BOS row) that random inputs and per-row averages do not show. Bounds must come from the analysis, not from measured margins.

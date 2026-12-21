@@ -27,7 +27,11 @@ What it reports (build/reports/rmsnorm_fp32_model.txt):
        cpu    = (y_cpu - y_exact) / ulp(y)                               the CPU op's rounding
      so that y_model - y_cpu = shared + elem - cpu (in ULPs of y).
 
+  4. The BOS row: how much of row 0's sum of squares its few massive activations hold, and
+     the sum and inv_rms errors of perturbed copies of row 0 against an ordinary row.
+
 Usage: python tools/rmsnorm_fp32_model.py [--t4-reports DIR] [--reps-all 64] [--reps-focus 1000]
+       python tools/rmsnorm_fp32_model.py --bos-only   (section 4 only, report rmsnorm_fp32_model_bos.txt)
 Needs the built llm_ops library and both checkpoints in the HF cache. About 7 minutes here.
 """
 from __future__ import annotations
@@ -179,11 +183,42 @@ class Tail:
         return out
 
 
+def bos_row_section(lines: list[str], copies: int = 5000) -> None:
+    """Why the T4's worst elements sit in row 0 (the BOS position): how much of each row's
+    sum of squares its largest terms hold, and the sum and inv_rms errors of perturbed
+    copies of row 0 against an ordinary row (TinyLlama layer06.attn_norm)."""
+    from helpers import PROMPTS, Reference, encode, hf_snapshot, hf_tensor, run_hf_reference
+    repo = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
+    snap = hf_snapshot(repo)
+    eps = json.loads((snap / "config.json").read_text())["rms_norm_eps"]
+    with tempfile.TemporaryDirectory() as tmp:
+        ref = Reference(run_hf_reference(snap, encode(snap, PROMPTS["paragraph"]), Path(tmp)))
+        lines.append("BOS row (row 0), TinyLlama, HF inputs captured on this machine:")
+        for name in ("layer06.in", "layer05.resid_mid"):
+            sq = ref[name].astype(np.float64) ** 2
+            top1 = sq.max(1) / sq.sum(1)
+            top3 = np.sort(sq, 1)[:, -3:].sum(1) / sq.sum(1)
+            lines.append(f"  {name}: largest x^2 holds {top1[0]:.3f} of row 0's sum of squares (top 3: {top3[0]:.3f}); "
+                         f"other rows: median {np.median(top1[1:]):.4f}, max {top1[1:].max():.4f}")
+        w = hf_tensor(repo, "model.layers.6.input_layernorm.weight").numpy()
+        x_all = ref["layer06.in"]
+    rng = np.random.default_rng(1)
+    for r in (0, 50):
+        x0 = x_all[r:r + 1]
+        x = (np.repeat(x0, copies, 0) * (1 + 1e-3 * rng.standard_normal((copies, x0.shape[1])))).astype(F32)
+        _, S, inv = model_rmsnorm(x, w, eps)
+        Se, inv_e, _ = exact_parts(x, w, eps)
+        se, ie = np.abs(S / Se - 1) / U, np.abs(inv / inv_e - 1) / U
+        lines.append(f"  layer06.attn_norm row {r}, {copies} perturbed copies: |sum rel err| mean {se.mean():.2f}u, "
+                     f"max {se.max():.2f}u; |inv_rms rel err| max {ie.max():.2f}u; copies above 3u: {int((ie > 3).sum())}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--t4-reports", type=Path, help="a T4 run's reports/ directory to compare the random cases with")
     ap.add_argument("--reps-all", type=int, default=64, help="perturbed copies of every row of every norm")
     ap.add_argument("--reps-focus", type=int, default=1000, help="perturbed copies for the two focus norms")
+    ap.add_argument("--bos-only", action="store_true", help="only the BOS-row section (about a minute)")
     args = ap.parse_args()
 
     import cops
@@ -195,6 +230,11 @@ def main() -> int:
     ops = cops.Ops(next(p for p in cops.BUILD.glob("*llm_ops.*") if p.suffix in (".dll", ".so")))
     lines = [f"worst-case bound, model vs CPU op (first order): dim 2048 -> {worst_case_ulp(2048)} ULP; "
              + ", ".join(f"{d} -> {worst_case_ulp(d)}" for d in (1, 7, 64, 255, 256, 257, 8192))]
+
+    if args.bos_only:
+        bos_row_section(lines)
+        write_report("rmsnorm_fp32_model_bos", "RMSNorm fp32 model, BOS row (tools/rmsnorm_fp32_model.py, DESIGN.md D23)", lines)
+        return 0
 
     # 1. random cases
     t4 = None
@@ -254,6 +294,7 @@ def main() -> int:
                     t = Tail()
                     t.add(ops, ref[in_name], weights[wname], eps, args.reps_focus, rng_focus)
                     lines += t.summary(f"  tail, {out_name}, x{args.reps_focus} copies of each row")
+    bos_row_section(lines)
     write_report("rmsnorm_fp32_model", "RMSNorm fp32 model (tools/rmsnorm_fp32_model.py, DESIGN.md D23)", lines)
     return 0
 
