@@ -153,6 +153,32 @@ int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim, const float*
   });
 }
 
+int llm_cuda_exp(const float* x, int64_t n, float* y) {
+  return guarded([&] {
+    if (!(n >= 0)) throw std::invalid_argument("exp_rn: need n >= 0");
+    if (!((x && y) || n == 0)) throw std::invalid_argument("exp_rn: null pointer");
+    if (n == 0) return;
+    const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(float);
+    const llm::DeviceBuffer d_x = to_device(x, bytes);
+    llm::DeviceBuffer d_y(bytes);
+    llm::cuda::exp_rn(d_x.as<const float>(), n, d_y.as<float>());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(y, d_y.get(), bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
+int llm_cuda_exp_sweep(uint32_t first_bits, uint32_t last_bits, int64_t* count, double* max_ulp,
+                       uint32_t* worst_bits, int64_t* not_correctly_rounded) {
+  return guarded([&] {
+    if (!(count && max_ulp && worst_bits && not_correctly_rounded)) throw std::invalid_argument("exp_rn_sweep: null pointer");
+    const llm::cuda::ExpSweep s = llm::cuda::exp_rn_sweep(first_bits, last_bits);
+    *count = s.count;
+    *max_ulp = s.max_ulp;
+    *worst_bits = s.worst_bits;
+    *not_correctly_rounded = s.not_correctly_rounded;
+  });
+}
+
 int llm_cuda_kv_cache_create(int n_layers, int max_seq, int n_kv_heads, int head_dim, llm_cuda_kv_cache** out) {
   return guarded([&] {
     if (!out) throw std::invalid_argument("kv_cache: null output pointer");

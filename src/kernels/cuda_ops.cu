@@ -4,12 +4,16 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include "kernels/cpu_ops.h"
+#include "kernels/exp_rn.cuh"
 #include "runtime/cuda_check.h"
+#include "runtime/device_buffer.h"
 
 namespace llm::cuda {
 
@@ -26,6 +30,7 @@ constexpr int kWarp = 32;
 constexpr int kMatmulThreads = 256;  // 8 warps per block, so 8 outputs per block
 constexpr int kMatmulMaxT = 65535;   // gridDim.y limit
 constexpr int kRopeThreads = 256;
+constexpr int kSweepBlocks = 2048;  // the exp sweep's grid: 2048 x 256 threads, each a strided share
 
 // One block per token. The block's threads copy the row together: thread i copies
 // elements i, i + 256, i + 512, ... Neighbouring threads touch neighbouring addresses,
@@ -141,6 +146,43 @@ __global__ void rope_kernel(float* x, int n_heads, int half, int64_t n, const fl
   v[i + half] = __fadd_rn(__fmul_rn(b, c[i + half]), __fmul_rn(a, s[i + half]));
 }
 
+// exp_rn elementwise, for testing it against its model (D25 14c).
+__global__ void exp_rn_kernel(const float* __restrict__ x, int64_t n, float* __restrict__ y) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) y[i] = exp_rn(x[i]);
+}
+
+// The exhaustive check of exp_rn: every float whose bits lie in [first, first + count).
+// Each thread keeps its own worst error (in ULPs of the exact e^x, taken from double exp,
+// whose error is ~1e-16 relative), the bits where it occurred, and how many results differ
+// from e^x correctly rounded; the host combines the threads' results.
+__global__ void exp_sweep_kernel(uint32_t first, int64_t count, double* max_err, uint32_t* worst_bits,
+                                 unsigned long long* not_cr) {
+  const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  double m = -1.0;
+  uint32_t wb = first;
+  unsigned long long bad = 0;
+  for (int64_t i = tid; i < count; i += stride) {
+    const uint32_t bits = first + static_cast<uint32_t>(i);
+    const float x = __uint_as_float(bits);
+    const float y = exp_rn(x);
+    const double e = exp(static_cast<double>(x));
+    int ex = 0;
+    frexp(fmax(e, 0x1p-126), &ex);             // e in [2^(ex-1), 2^ex); subnormal spacing below 2^-126
+    double err = fabs(static_cast<double>(y) - e) / ldexp(1.0, ex - 24);
+    if (err != err) err = INFINITY;            // a NaN result is the worst possible
+    if (err > m) {
+      m = err;
+      wb = bits;
+    }
+    bad += (y != __double2float_rn(e)) ? 1 : 0;
+  }
+  max_err[tid] = m;
+  worst_bits[tid] = wb;
+  not_cr[tid] = bad;
+}
+
 }  // namespace
 
 void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
@@ -182,6 +224,44 @@ void matmul(const float* x, const float* W, int T, int in, int out, float* y) {
                   static_cast<unsigned int>(T));
   matmul_kernel<<<grid, kMatmulThreads>>>(x, W, in, out, y);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void exp_rn(const float* x, int64_t n, float* y) {
+  require(n >= 0, "exp_rn: need n >= 0");
+  require((x && y) || n == 0, "exp_rn: null pointer");
+  if (n == 0) return;
+  const int64_t blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  require(blocks <= 2147483647, "exp_rn: n too large for one launch");
+  exp_rn_kernel<<<static_cast<unsigned int>(blocks), kElementwiseThreads>>>(x, n, y);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+ExpSweep exp_rn_sweep(uint32_t first_bits, uint32_t last_bits) {
+  require(first_bits <= last_bits, "exp_rn_sweep: need first_bits <= last_bits");
+  const int64_t count = static_cast<int64_t>(last_bits) - first_bits + 1;
+  const int threads = kSweepBlocks * kElementwiseThreads;
+  DeviceBuffer d_err(threads * sizeof(double)), d_bits(threads * sizeof(uint32_t)),
+      d_bad(threads * sizeof(unsigned long long));
+  exp_sweep_kernel<<<kSweepBlocks, kElementwiseThreads>>>(first_bits, count, d_err.as<double>(),
+                                                         d_bits.as<uint32_t>(), d_bad.as<unsigned long long>());
+  CUDA_CHECK(cudaGetLastError());
+  std::vector<double> err(threads);
+  std::vector<uint32_t> bits(threads);
+  std::vector<unsigned long long> bad(threads);
+  CUDA_CHECK(cudaMemcpy(err.data(), d_err.get(), d_err.size(), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(bits.data(), d_bits.get(), d_bits.size(), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(bad.data(), d_bad.get(), d_bad.size(), cudaMemcpyDeviceToHost));
+  ExpSweep s;
+  s.count = count;
+  s.max_ulp = -1.0;
+  for (int t = 0; t < threads; ++t) {
+    if (err[t] > s.max_ulp) {
+      s.max_ulp = err[t];
+      s.worst_bits = bits[t];
+    }
+    s.not_correctly_rounded += static_cast<int64_t>(bad[t]);
+  }
+  return s;
 }
 
 void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin) {

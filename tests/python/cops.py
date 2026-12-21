@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 6  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 7  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -65,6 +65,10 @@ class CudaOps:
         lib.llm_cuda_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
         lib.llm_cuda_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
         lib.llm_cuda_rope_apply.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
+        lib.llm_cuda_exp.argtypes = [_F32, ctypes.c_int64, _F32]
+        _pi64 = ctypes.POINTER(ctypes.c_int64)
+        lib.llm_cuda_exp_sweep.argtypes = [ctypes.c_uint32, ctypes.c_uint32, _pi64, ctypes.POINTER(ctypes.c_double),
+                                           ctypes.POINTER(ctypes.c_uint32), _pi64]
         _h = ctypes.c_void_p
         lib.llm_cuda_kv_cache_create.argtypes = [_c_int, _c_int, _c_int, _c_int, ctypes.POINTER(_h)]
         lib.llm_cuda_kv_cache_destroy.argtypes, lib.llm_cuda_kv_cache_destroy.restype = [_h], None
@@ -129,6 +133,22 @@ class CudaOps:
         assert out.shape == (T, n_heads * head_dim) and cos.shape == sin.shape == (T, head_dim)
         self._check(self.lib.llm_cuda_rope_apply(out, T, n_heads, head_dim, cos, sin))
         return out
+
+    def exp(self, x: np.ndarray) -> np.ndarray:
+        """exp_rn elementwise (D25), any shape."""
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        y = np.empty_like(x)
+        self._check(self.lib.llm_cuda_exp(x, x.size, y))
+        return y
+
+    def exp_sweep(self, first_bits: int, last_bits: int) -> dict:
+        """Every float with bits in [first_bits, last_bits] through exp_rn, against double exp."""
+        count, worst, bad = ctypes.c_int64(), ctypes.c_uint32(), ctypes.c_int64()
+        max_ulp = ctypes.c_double()
+        self._check(self.lib.llm_cuda_exp_sweep(first_bits, last_bits, ctypes.byref(count), ctypes.byref(max_ulp),
+                                                ctypes.byref(worst), ctypes.byref(bad)))
+        x = float(np.array(worst.value, dtype=np.uint32).view(np.float32))
+        return dict(count=count.value, max_ulp=max_ulp.value, worst_x=x, not_correctly_rounded=bad.value)
 
     def kv_cache(self, n_layers: int, max_seq: int, n_kv_heads: int, head_dim: int) -> "KVCache":
         """The GPU cache, with the same Python interface as Ops.kv_cache."""

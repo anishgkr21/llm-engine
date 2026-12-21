@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 6
+#define LLM_CUDA_ABI_VERSION 7
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -52,6 +52,15 @@ LLM_CUDA_API int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim,
  * functions, rules and messages as llm_kv_cache in c_api.h. write takes HOST rows
  * [T, n_kv_heads*head_dim]: they are checked, copied to a device buffer, then written with
  * the engine's device-to-device copy. read copies filled positions back to the host. */
+/* exp_rn (D25), the softmax's exp: y[i] = exp_rn(x[i]), n elements. */
+LLM_CUDA_API int llm_cuda_exp(const float* x, int64_t n, float* y);
+
+/* The exhaustive check of exp_rn over every float with bits in [first_bits, last_bits]
+ * (llm::cuda::exp_rn_sweep). Outputs: floats checked, worst error in ULPs of e^x, the bits
+ * of the x where it occurred, and the number of results not correctly rounded. */
+LLM_CUDA_API int llm_cuda_exp_sweep(uint32_t first_bits, uint32_t last_bits, int64_t* count, double* max_ulp,
+                                    uint32_t* worst_bits, int64_t* not_correctly_rounded);
+
 typedef struct llm_cuda_kv_cache llm_cuda_kv_cache;
 LLM_CUDA_API int llm_cuda_kv_cache_create(int n_layers, int max_seq, int n_kv_heads, int head_dim,
                                           llm_cuda_kv_cache** out);

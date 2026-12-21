@@ -686,3 +686,54 @@ Plan approved 2026-12-21:
   - **Real data:** HF's post-RoPE K and V, prefill T − 3 then 3 single steps in every layer, read back bit-identical to HF's own cache.
   - **C++:** `cuda_kv_cache_matches_cpu_cache`, under compute-sanitizer.
 - **Checked on the dev PC:** every Python test path ran with a stand-in (the CPU cache behind the GPU names) and passed. The C++ code compiles against the stub `cuda_runtime.h`.
+
+**14c. exp_rn, our own exp for the softmax.**
+- **Why not CUDA's `expf`:** it is accurate to 2 ULP, but its algorithm isn't published, so no model can predict its bits. Attention's rule 1 (bitwise against an fp32 model) needs every operation in the kernel to be one whose result is fixed. `exp_rn` (`src/kernels/exp_rn.cuh`) is built only from correctly rounded fp32 operations.
+- **Algorithm:**
+  - **Range reduction:** k = rint(x·log2 e), so x = k·ln2 + r with |r| ≤ ln2/2. r = fma(−k, LN2_HI, x), then fma(−k, LN2_LO, r), with ln2 split in two floats (Cody–Waite).
+  - **Polynomial:** a Taylor polynomial of degree 7 in Horner form, one fma per step, with coefficients 1/i! rounded to fp32.
+  - **Scaling:** the result is p·2^k, built from the exponent bits. It is exact for normal results; for subnormal results it rounds once. For k < −126 it first scales by 2^−100, which is exact; k = 128 becomes 2·2^127.
+  - **Special cases:** NaN → NaN, x < −104 → 0, x > 88.8 → inf.
+- **Model:** `tools/exp_fp32_model.py` repeats it bit for bit (`model_exp`), using the fma32 of D23–D24.
+- **Derived bound (set before any GPU measurement):** `derived_ulp_bound()` gives **E = 1.4873 ULP** of the exact e^x. It is under the approved ceiling of 2.
+  1. **Reduction:** the first fma is exact.
+     - x and k·LN2_HI are multiples of 2^−24 when |x| ≥ 1/2. When |x| < 1/2, k is 0 (r1 = x) or ±1 (both are multiples of 2^−25).
+     - |r1| < 1/2 then fits in 24 bits on that grid.
+     - The second fma rounds once: 0.347u at |r| = ln2/2. The two-float ln2 is off by ~1e-16 per unit of k, which is negligible.
+  2. **Polynomial:** the Taylor remainder r⁸/8!·e^max(r,0) contributes 0.123u. The rounding of the coefficients contributes 0.005u.
+  3. **Horner:** e_i ≤ |r|·e_{i+1} + u(|q_i| + |r|·e_{i+1}), bounded on 20,000 sub-intervals of r. This contributes 0.500u entering the last fma. All of steps 1–3 are divided by the smallest e^r on each sub-interval.
+     - Their total is D = 0.9745 (relative error before the last rounding, in units of u). The worst case is at r = −ln2/2.
+  4. **Last rounding, normal results:** the last fma rounds (≤ ½ ULP) and the scaling is exact. Because D < 1, the computed value can't cross a power of two by a whole ULP, so E = ½ + D = 1.4745.
+  5. **Last rounding, subnormal results:** the last fma's rounding is under ½ ULP of the subnormal spacing, and the scaling rounds once more (≤ ½). D counts at most half, so E = 1 + D/2 = 1.4873.
+- **Rule (approved, set before measuring):**
+  1. **Bit for bit equal to the model** on:
+     - special values;
+     - 4 million random floats in [−104, 0];
+     - 1 million inputs with subnormal results;
+     - 1 million in (0, 88.8];
+     - 1 million random bit patterns.
+
+     Any difference: stop.
+  2. **Exhaustively, every float in [−104, 0]** (1,120,927,745 values) is within E against double exp computed on the GPU. Double exp's own error, ~1e-16 relative, is far below these.
+     - The same check runs on every float in [0, 88.72283], where e^x is finite (1,118,925,336 values).
+     - Reported, not gated: the worst x and the count of results that are not correctly rounded.
+- **Tests:**
+  - `tests/python/test_exp_model.py` (fast, no GPU):
+    - the model equals a separately written scalar version that rounds every step from exact rationals (2,010 values, including subnormal results and the overflow edge);
+    - the model is within E on 1 million random floats;
+    - the bound and its parts are the values above;
+    - special values.
+  - `tests/python/test_cuda_exp.py`:
+    - rule 1;
+    - rule 2, through the sweep `llm::cuda::exp_rn_sweep`: each GPU thread keeps its worst error, and the host combines them;
+    - exp(±0) is exactly 1, which is the softmax's largest term;
+    - bad arguments.
+
+    Reports: `cuda_exp_vs_model.txt`, `cuda_exp_exhaustive.txt`.
+  - **C++:** `cuda_exp_matches_host_model_bitwise` (a host copy with `std::fma` on 20,019 values, and an 8.4-million-float sweep over [−1, −½] within E) and `cuda_exp_rejects_bad_arguments`, under compute-sanitizer.
+- **Bridge:** `llm_cuda_exp`, `llm_cuda_exp_sweep`. ABI version 7.
+- **Checked on the dev PC:**
+  - The model tests pass.
+  - The C++ host copy, built with MinGW g++, equals the Python model bit for bit on 1.2 million values.
+  - Every CUDA test path passed with a stand-in GPU (the model, with a random sample standing in for the sweep). A flipped bit stops rule 1.
+  - The stand-in's numbers are not measurements.

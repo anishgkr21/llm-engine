@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -424,6 +425,76 @@ TEST(cuda_rope_rejects_bad_arguments) {
   try { llm::cuda::rope_apply(buf, 1, 1, 2, nullptr, buf); } catch (const std::invalid_argument&) { ++threw; }
   CHECK(threw == 3);
   llm::cuda::rope_apply(nullptr, 0, 1, 2, nullptr, nullptr);  // T == 0: no launch
+}
+
+// Host copy of exp_rn (kernels/exp_rn.cuh): the same correctly rounded steps, with
+// std::fma for __fmaf_rn and a plain float multiply for __fmul_rn (no contraction:
+// ISO C++ mode, D12). Like tools/exp_fp32_model.py, so the GPU must equal it bit for bit.
+static float exp_rn_host(float x) {
+  if (std::isnan(x)) return x;
+  if (x < -104.0f) return 0.0f;
+  if (x > 88.8f) return INFINITY;
+  const float k = std::rint(x * 0x1.715476p+0f);
+  float r = std::fma(-k, 0x1.62e43p-1f, x);
+  r = std::fma(-k, -0x1.05c61p-29f, r);
+  float p = 0x1.a01a02p-13f;
+  for (const float c : {0x1.6c16c2p-10f, 0x1.111112p-7f, 0x1.555556p-5f, 0x1.555556p-3f, 0.5f, 1.0f, 1.0f}) {
+    p = std::fma(p, r, c);
+  }
+  int ki = static_cast<int>(k);
+  if (ki < -126) {
+    p = p * 0x1p-100f;
+    ki += 100;
+  }
+  if (ki == 128) {
+    p = p * 2.0f;
+    ki = 127;
+  }
+  const uint32_t bits = static_cast<uint32_t>(ki + 127) << 23;
+  float scale;
+  std::memcpy(&scale, &bits, sizeof scale);
+  return p * scale;
+}
+
+// exp_rn on the GPU equals its host copy bit for bit on 20,001 points across [-104, 0], the
+// subnormal results, and the special cases; exp(0) is exactly 1; a small sweep stays within
+// the derived bound (1.4873 ULP, tools/exp_fp32_model.py). Also runs under compute-sanitizer.
+TEST(cuda_exp_matches_host_model_bitwise) {
+  std::vector<float> x;
+  for (int i = 0; i <= 20000; ++i) x.push_back(-104.0f * static_cast<float>(i) / 20000.0f);
+  for (const float v : {0.0f, -0.0f, -87.5f, -100.0f, -103.97f, -104.0f, -104.5f, -1e30f, -INFINITY, INFINITY,
+                        NAN, 1.0f, 88.72283f, 88.75f, 88.8f, 89.0f, 1e-30f, -1e-30f}) {
+    x.push_back(v);
+  }
+  try {
+    llm::DeviceBuffer d_x = upload(x), d_y(x.size() * sizeof(float));
+    llm::cuda::exp_rn(d_x.as<const float>(), static_cast<int64_t>(x.size()), d_y.as<float>());
+    const std::vector<float> got = download<float>(d_y);
+    bool same = true;
+    for (std::size_t i = 0; i < x.size(); ++i) {
+      const float want = exp_rn_host(x[i]);
+      same = same && ((std::isnan(got[i]) && std::isnan(want)) || std::memcmp(&got[i], &want, sizeof(float)) == 0);
+    }
+    CHECK(same);
+    CHECK(got[0] == 1.0f);  // x = 0
+    // -1 .. -0.5 as bits: 0xBF000000 .. 0xBF800000, about 8.4 million floats.
+    const llm::cuda::ExpSweep s = llm::cuda::exp_rn_sweep(0xBF000000u, 0xBF800000u);
+    CHECK(s.count == 0x800001);
+    CHECK(s.max_ulp <= 1.4873);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+    CHECK(false);
+  }
+}
+
+TEST(cuda_exp_rejects_bad_arguments) {
+  float dummy = 0;
+  int threw = 0;
+  try { llm::cuda::exp_rn(&dummy, -1, &dummy + 1); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::exp_rn(nullptr, 4, &dummy); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::exp_rn_sweep(2, 1); } catch (const std::invalid_argument&) { ++threw; }
+  CHECK(threw == 3);
+  llm::cuda::exp_rn(nullptr, 0, nullptr);  // n == 0: no launch
 }
 
 // llm::DeviceKVCache against llm::KVCache (D25 14b): the same writes from device rows read

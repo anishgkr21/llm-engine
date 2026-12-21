@@ -57,4 +57,18 @@ void matmul(const float* x, const float* W, int T, int in, int out, float* y);
 // bit-identical to it. Argument checks and messages are llm::cpu::check_rope's.
 void rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos, const float* sin);
 
+// exp_rn (kernels/exp_rn.cuh, D25), the softmax's exp, elementwise over n floats, for
+// testing it against its fp32 model. y must not overlap x.
+void exp_rn(const float* x, int64_t n, float* y);
+
+// The exhaustive check of exp_rn: every float whose bit pattern lies in
+// [first_bits, last_bits], compared on the device with double exp. Synchronous.
+struct ExpSweep {
+  int64_t count = 0;                  // floats checked
+  double max_ulp = 0;                 // worst |exp_rn(x) - e^x| in ULPs of e^x
+  uint32_t worst_bits = 0;            // the x where it occurred, as bits
+  int64_t not_correctly_rounded = 0;  // results that differ from e^x rounded to nearest
+};
+ExpSweep exp_rn_sweep(uint32_t first_bits, uint32_t last_bits);
+
 }  // namespace llm::cuda
