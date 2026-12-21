@@ -62,16 +62,20 @@ void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* o
   }
 }
 
-void matmul(const float* x, const float* W, int T, int in, int out, float* y) {
+void check_matmul(const float* x, const float* W, int T, int in, int out, const float* y) {
   require(T >= 0 && in > 0 && out > 0, "matmul: need T >= 0, in > 0, out > 0");
   require((x && y) || T == 0, "matmul: null pointer");
   require(W != nullptr, "matmul: null weight pointer");
-  const size_t n_in = static_cast<size_t>(in), n_out = static_cast<size_t>(out);
   if (T > 0) {
-    const float* x_end = x + static_cast<size_t>(T) * n_in;
-    const float* y_end = y + static_cast<size_t>(T) * n_out;
+    const float* x_end = x + static_cast<size_t>(T) * static_cast<size_t>(in);
+    const float* y_end = y + static_cast<size_t>(T) * static_cast<size_t>(out);
     require(y_end <= x || x_end <= y, "matmul: y must not overlap x");
   }
+}
+
+void matmul(const float* x, const float* W, int T, int in, int out, float* y) {
+  check_matmul(x, W, T, in, out, y);
+  const size_t n_in = static_cast<size_t>(in), n_out = static_cast<size_t>(out);
 
   // Outer loop over weight rows: each row of W (in floats) is read from memory once
   // and reused for all T tokens. schedule(static) splits rows into fixed blocks.

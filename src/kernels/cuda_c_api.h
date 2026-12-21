@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 3
+#define LLM_CUDA_ABI_VERSION 4
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -37,6 +37,10 @@ LLM_CUDA_API int llm_cuda_rmsnorm(const float* x, const float* w, int T, int dim
 /* out[i] = silu(gate[i]) * up[i], n elements. out may equal gate or up: then the kernel
  * writes into that input's device buffer too. */
 LLM_CUDA_API int llm_cuda_silu_mul(const float* gate, const float* up, int64_t n, float* out);
+
+/* y = x * W^T: x [T, in], W [out, in], y [T, out]. The CPU op's argument checks and
+ * messages (y must not overlap x), run on the host pointers before anything is copied. */
+LLM_CUDA_API int llm_cuda_matmul(const float* x, const float* W, int T, int in, int out, float* y);
 
 #ifdef __cplusplus
 }

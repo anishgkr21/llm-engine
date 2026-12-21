@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "kernels/cpu_ops.h"
 #include "runtime/cuda_check.h"
 
 namespace llm::cuda {
@@ -21,6 +22,9 @@ void require(bool ok, const std::string& msg) {
 constexpr int kEmbedThreads = 256;
 constexpr int kNormThreads = 256;  // a power of two: the tree reduction halves it each step
 constexpr int kElementwiseThreads = 256;
+constexpr int kWarp = 32;
+constexpr int kMatmulThreads = 256;  // 8 warps per block, so 8 outputs per block
+constexpr int kMatmulMaxT = 65535;   // gridDim.y limit
 
 // One block per token. The block's threads copy the row together: thread i copies
 // elements i, i + 256, i + 512, ... Neighbouring threads touch neighbouring addresses,
@@ -84,6 +88,35 @@ __global__ void silu_mul_kernel(const float* gate, const float* up, int64_t n, f
   }
 }
 
+// Matmul: one warp per output y[t, o] (D24). Block (x, y) holds 8 warps, for outputs
+// o = 8 * blockIdx.x + warp of token t = blockIdx.y.
+// 1. Lane j accumulates x[t, k] * W[o, k] for k = j, j+32, j+64, ... in ascending order
+//    with __fmaf_rn (the first fma rounds the product itself). In each step the warp's
+//    32 lanes read 32 consecutive floats of W's row and of x's row: one 128-byte
+//    transaction each (coalesced). Every warp of a block reads the same x row.
+// 2. The 32 partial sums are added in a tree with warp shuffles: at offset 16, 8, 4, 2, 1
+//    lane i adds the value of lane i + offset (__shfl_down_sync, __fadd_rn). After 5
+//    steps lane 0 holds the total and writes it. No shared memory and no barrier: a
+//    warp's lanes exchange registers directly.
+// A warp whose o is past the end returns before the shuffles. o is the same for all 32
+// lanes of a warp, so a warp either runs whole or exits whole, and the full-mask shuffle
+// never waits for a lane that has left.
+__global__ void matmul_kernel(const float* __restrict__ x, const float* __restrict__ W, int in, int out,
+                              float* __restrict__ y) {
+  const int lane = threadIdx.x % kWarp;
+  const int o = blockIdx.x * (blockDim.x / kWarp) + threadIdx.x / kWarp;
+  if (o >= out) return;
+  const float* xr = x + static_cast<int64_t>(blockIdx.y) * in;
+  const float* wr = W + static_cast<int64_t>(o) * in;
+
+  float acc = 0.0f;
+  for (int k = lane; k < in; k += kWarp) acc = __fmaf_rn(xr[k], wr[k], acc);
+  for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+    acc = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, offset));
+  }
+  if (lane == 0) y[static_cast<int64_t>(blockIdx.y) * out + o] = acc;
+}
+
 }  // namespace
 
 void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T, float* out) {
@@ -113,6 +146,17 @@ void silu_mul(const float* gate, const float* up, int64_t n, float* out) {
   const int64_t blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
   require(blocks <= 2147483647, "silu_mul: n too large for one launch");  // grid x limit 2^31 - 1
   silu_mul_kernel<<<static_cast<unsigned int>(blocks), kElementwiseThreads>>>(gate, up, n, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void matmul(const float* x, const float* W, int T, int in, int out, float* y) {
+  llm::cpu::check_matmul(x, W, T, in, out, y);  // the CPU op's checks and messages
+  require(T <= kMatmulMaxT, "matmul: T too large for one launch (at most 65535)");
+  if (T == 0) return;
+  const int outputs_per_block = kMatmulThreads / kWarp;
+  const dim3 grid(static_cast<unsigned int>((out + outputs_per_block - 1) / outputs_per_block),
+                  static_cast<unsigned int>(T));
+  matmul_kernel<<<grid, kMatmulThreads>>>(x, W, in, out, y);
   CUDA_CHECK(cudaGetLastError());
 }
 

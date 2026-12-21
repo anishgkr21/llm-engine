@@ -35,6 +35,12 @@ void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* o
 // for any thread count. y must not overlap x.
 void matmul(const float* x, const float* W, int T, int in, int out, float* y);
 
+// The argument checks matmul() runs, on their own: shapes, null pointers, and y not
+// overlapping x. Throws std::invalid_argument. The GPU path runs the same checks, so the
+// two error messages stay identical (as check_embed_tokens, D22). Pointers are only
+// compared, never read, so device pointers can be checked too.
+void check_matmul(const float* x, const float* W, int T, int in, int out, const float* y);
+
 // SwiGLU activation, as in LlamaMLP:  out[i] = silu(gate[i]) * up[i],
 // with silu(z) = z / (1 + exp(-z)). n elements. out may be gate or up.
 void silu_mul(const float* gate, const float* up, int64_t n, float* out);

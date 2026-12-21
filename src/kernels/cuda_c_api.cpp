@@ -117,4 +117,20 @@ int llm_cuda_silu_mul(const float* gate, const float* up, int64_t n, float* out)
   });
 }
 
+int llm_cuda_matmul(const float* x, const float* W, int T, int in, int out, float* y) {
+  return guarded([&] {
+    llm::cpu::check_matmul(x, W, T, in, out, y);  // host pointers: the CPU op's checks and messages
+    if (T == 0) return;
+    const std::size_t x_bytes = static_cast<std::size_t>(T) * in * sizeof(float);
+    const std::size_t w_bytes = static_cast<std::size_t>(out) * in * sizeof(float);
+    const std::size_t y_bytes = static_cast<std::size_t>(T) * out * sizeof(float);
+    const llm::DeviceBuffer d_x = to_device(x, x_bytes);
+    const llm::DeviceBuffer d_w = to_device(W, w_bytes);
+    llm::DeviceBuffer d_y(y_bytes);
+    llm::cuda::matmul(d_x.as<const float>(), d_w.as<const float>(), T, in, out, d_y.as<float>());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(y, d_y.as<float>(), y_bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
 }  // extern "C"

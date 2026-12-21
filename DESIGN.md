@@ -569,3 +569,54 @@ Approved 2026-12-19, with the bound below, before anything was measured.
 - **What carries over to the next kernels.**
   - The rule "bitwise against an fp32 model, plus a bound derived for the algorithm" is the template for matmul (D24).
   - **Real activations have structure** (massive activations in the BOS row) that random inputs and per-row averages do not show. Bounds must come from the analysis, not from measured margins.
+
+### D24. Naive CUDA matmul (13): one warp per output, checked bit for bit against its fp32 model
+Approved 2026-12-21, before anything was measured: warp per output with the shuffle reduction; bit for bit against the fp32 model; the bound γ_n·Σ|x·w| + ulp(y_cpu) on every element; no err/ref gate (reported only).
+- **What it computes.** `llm::cuda::matmul(x, W, T, in, out, y)`: y[t, o] = Σ_k x[t, k]·W[o, k], with W in HF's `[out, in]` layout and all pointers on the device. It is one function for every projection and for the tied `lm_head`.
+- **Argument checks are shared.** `llm::cpu::check_matmul` is the CPU op's checks pulled into one function (shapes, null pointers, y not overlapping x). The CUDA op and the bridge both call it, so the messages are identical, as with `check_embed_tokens` (D22). It only compares pointers, so device pointers can be checked too. The CUDA op also requires T ≤ 65,535, the grid's y limit.
+- **Kernel: one warp (32 threads) per output.**
+  - **Grid.** Blocks of 256 threads hold 8 warps, so 8 outputs per block. The grid is (⌈out/8⌉, T).
+  - **Lane sums.** Lane j accumulates k = j, j+32, … in ascending order with `__fmaf_rn`. At each step the warp reads 32 consecutive floats of W's row and of x's row: one 128-byte transaction each (coalesced).
+  - **Shuffle tree.** The 32 partial sums are added in 5 steps of `__shfl_down_sync` with `__fadd_rn`, at offsets 16, 8, 4, 2, 1, and lane 0 writes y. Lanes exchange registers directly: no shared memory and no barrier.
+  - **Partly used last block.** A warp whose output is past the end returns before the shuffles. Its output index is the same for all 32 lanes, so a warp leaves whole, and the full-mask shuffle never waits on a lane that has left.
+  - **Every operation is round-to-nearest,** so the result depends only on the source (as RMSNorm, D23).
+- **Why one warp per output, not one thread per output.**
+  - **Memory.** One thread per output has neighbouring threads reading W rows `in` floats apart, so nothing coalesces.
+  - **Accuracy.** A term then passes through up to `in` roundings, against ⌈in/32⌉ + 5 here: 8192 vs 261 at in = 8192, a 31× tighter worst-case bound.
+  - **Cost.** One new idea, the shuffle reduction.
+  - **What waits for Phase 3:** shared-memory tiling, reusing a W row across tokens in prefill, wider loads, and the comparison with cuBLAS. No speed is measured here; that is Phase 2 (`bench/`).
+- **Rule 1: bit for bit equal to the fp32 model** (`model_matmul` in `tools/matmul_fp32_model.py`, built on `fma32` in `tools/rmsnorm_fp32_model.py`). This is the correctness check.
+  - Every element of the random shapes.
+  - For each real matmul, every row and a fixed set of 256 output columns (`sample_cols`): the first and last 8, both sides of the first block boundaries, and the rest drawn with a fixed seed.
+  - **If it fails on the T4, we stop,** as for RMSNorm.
+- **Rule 2: the error bound, on every element.** |y_gpu − y_cpu| ≤ γ_n·Σ_k|x_k·w_k| + ulp(y_cpu), with n = ⌈in/32⌉ + 5 and γ_n = n·u/(1 − n·u), u = 2⁻²⁴. That gives n = 69 at in = 2048, 181 at 5632 and 261 at 8192.
+  - **Where it comes from.** It is the standard worst case for a sum in which each term passes through at most n roundings: the lane's fmas (the first rounds the product), then the 5 tree levels. The CPU op adds at most half an ULP, plus a double-precision error far below it; one full ULP covers both.
+  - **Why Σ|x·w| and not |y|.** A dot product can cancel: a small y can still carry the rounding error of large terms. So a ULP bound, or err/ref, is the wrong tool for matmul. The random test includes a case built to cancel (x = [a, −a], W rows = [w, w]): every exact y is 0, while the terms are large.
+  - **No err/ref gate.** The bound divided by max|y| can legitimately exceed 1e-6, and HF's own fp32 matmul reached 8.2e-7 (D13). err/ref is reported against the CPU op and against HF.
+- **Also reported: k_eff** = max |y_gpu − y_exact| / (u·Σ|x·w|), the effective number of roundings, next to its bound n and to √n, the typical size of a random walk. It shows how far real data sits from the worst case, without turning a measured margin into a gate (the D23 lesson).
+- **The model itself is tested** (`tests/python/test_matmul_model.py`, fast, no GPU):
+  - `fma32` equals exact rational arithmetic rounded once, on 4,000 triples including near-total cancellation and fp32-subnormal results;
+  - `model_matmul` equals a separately written scalar implementation in exact rationals, lane by lane and step by step through the tree;
+  - selecting rows and columns gives the same bits as the full model;
+  - the model stays within rule 2 of the CPU op, including the cancelling case;
+  - `roundings()` and `sample_cols()` give the values stated here.
+- **The model's fma, made fast enough for real matmuls.** a·b is exact in double, so s = a·b + c rounds at most once there. Rounding s to fp32 is then correct unless that add rounded **and** s lies exactly on an fp32 midpoint, or in the fp32 subnormal range, where the grid differs.
+  - **Finding the candidates.** A double whose low 29 mantissa bits are 1000…0 is an fp32 midpoint, so one integer test finds them.
+  - **Redoing only what needs it.** Only the candidates get the TwoSum test of whether the add rounded, and only those that did are redone in exact rationals.
+  - **Why that matters on real data.** Weights from bf16 have 8 significant bits, so exact midpoints (true ties, which round-half-even already handles) are common there. Sending every midpoint to the exact path made one Llama `q_proj` check (92 rows × 256 columns) take 8.5 s on the dev PC. With the TwoSum filter it takes 1.0 s, and a `down_proj` 3.8 s instead of 20.6 s.
+  - This replaced the D23 version, which computed TwoSum on every element. The model tests, RMSNorm's included, pass on the new one.
+  - **Cost on GPU runs.** The real-activation matmul tests run the model on about 2.7 million outputs for Llama (16 layers × 7 matmuls × 256 columns × 92 rows, plus the logits) and 4.0 million for TinyLlama, so they add a few minutes to a `fast` T4 run.
+- **CUDA tests** (`tests/python/test_cuda_matmul.py`):
+  - **Random shapes:** the CPU test's Llama shapes plus shapes that end the 32-lane loop and the 8-output blocks in every way (in = 1, 5, 31, 33, 100; out = 1, 7, 9, 257), and the cancelling case. Report: `cuda_matmul_random_vs_cpu.txt`.
+  - **Special values:** ±0, ±inf, NaN, ±3e38 (overflow), 1e-45. NaN must appear in the same places, and every other element must have the model's bits; the NaN payload is not modelled.
+  - **Repeatability and row independence:** repeated runs give the same bits; rows 0, 45 and 91 computed alone equal the same rows of a batch of 92 (decode == prefill).
+  - **Arguments:** T = 0 works, and overlap and bad shapes are rejected with exactly the CPU op's messages.
+  - **Real activations (slow + cuda):** every q, k, v, o_proj, gate, up, down and the logits of both models, each fed HF's captured input, under both rules. Report: `cuda_matmul_real_*`.
+  - **C++** `cuda_matmul_matches_model_bitwise_and_cpu_within_bound` (T = 3, in = 100, out = 19: a partly used last pass and a partly used last block) and `cuda_matmul_rejects_bad_arguments`, both under `compute-sanitizer`.
+- **Bridge:** `llm_cuda_matmul` takes host arrays. It runs `check_matmul` on the host pointers before copying anything, then copies x and W in and y out. ABI version 4.
+- **Checked on the dev PC (no GPU):**
+  - The default build passes CTest. The fast suite gives 156 passed and 37 skipped (the CUDA tests). A GPU run's selection, `-m "not slow or cuda"`, collects 201 tests.
+  - `test_cuda.cpp` and `cuda_c_api.cpp` compile against a stub `cuda_runtime.h` with `-Wall -Wextra -Wpedantic`.
+  - **Every CUDA test path was driven with a stand-in GPU** that returns the model's output (on real matmuls: the model on the sampled columns, the CPU op elsewhere). Every test passes, including both models' real matmuls. A flipped bit fails each random case with the "stop" message.
+  - The stand-in's numbers are not measurements and are not recorded.
+  - **The kernel has not been compiled by nvcc;** the next T4 run is its first.

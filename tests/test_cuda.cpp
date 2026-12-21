@@ -294,6 +294,89 @@ TEST(cuda_rmsnorm_rejects_bad_arguments) {
   llm::cuda::rmsnorm(&dummy, &dummy, 0, 4, 1e-5f, &dummy);  // T == 0: no launch
 }
 
+// Host copy of the matmul kernel's arithmetic (D24, tools/matmul_fp32_model.py): for each
+// output, 32 lane sums built with std::fma over k = lane, lane+32, ..., then the 5-step
+// tree s[i] += s[i+off]. Each ISO C++ float operation rounds once (as rmsnorm_model).
+std::vector<float> matmul_model(const std::vector<float>& x, const std::vector<float>& W, int T, int in, int out) {
+  constexpr int kLanes = 32;
+  std::vector<float> y(static_cast<std::size_t>(T) * out);
+  for (int t = 0; t < T; ++t) {
+    for (int o = 0; o < out; ++o) {
+      float s[kLanes];
+      for (int j = 0; j < kLanes; ++j) {
+        float acc = 0.0f;
+        for (int k = j; k < in; k += kLanes) {
+          acc = std::fma(x[static_cast<std::size_t>(t) * in + k], W[static_cast<std::size_t>(o) * in + k], acc);
+        }
+        s[j] = acc;
+      }
+      for (int off = kLanes / 2; off > 0; off /= 2) {
+        for (int j = 0; j < off; ++j) s[j] = s[j] + s[j + off];
+      }
+      y[static_cast<std::size_t>(t) * out + o] = s[0];
+    }
+  }
+  return y;
+}
+
+// llm::cuda::matmul equals the host model bit for bit, and is within the D24 bound of
+// llm::cpu::matmul on every element: gamma_n * sum|x*w| + ulp(y_cpu), n = ceil(in/32) + 5.
+// in = 100 leaves the last 32-lane pass partly used; out = 19 leaves the last block (8
+// outputs) partly used, so compute-sanitizer also checks the early-exit warps.
+TEST(cuda_matmul_matches_model_bitwise_and_cpu_within_bound) {
+  const int T = 3, in = 100, out = 19;
+  std::vector<float> x(static_cast<std::size_t>(T) * in), W(static_cast<std::size_t>(out) * in);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.71f * static_cast<float>(i)) * 2.0f;
+  for (std::size_t i = 0; i < W.size(); ++i) W[i] = std::cos(0.29f * static_cast<float>(i)) * 0.5f;
+  std::vector<float> want(static_cast<std::size_t>(T) * out);
+  llm::cpu::matmul(x.data(), W.data(), T, in, out, want.data());
+  const std::vector<float> model = matmul_model(x, W, T, in, out);
+  try {
+    llm::DeviceBuffer d_x = upload(x), d_w = upload(W), d_y(want.size() * sizeof(float));
+    llm::cuda::matmul(d_x.as<const float>(), d_w.as<const float>(), T, in, out, d_y.as<float>());
+    const std::vector<float> got = download<float>(d_y);
+    CHECK(std::memcmp(got.data(), model.data(), got.size() * sizeof(float)) == 0);
+    const int n = (in + 31) / 32 + 5;
+    const double u = std::ldexp(1.0, -24), gamma = n * u / (1 - n * u);
+    bool within = true;
+    for (int t = 0; t < T; ++t) {
+      for (int o = 0; o < out; ++o) {
+        double mag = 0.0;
+        for (int k = 0; k < in; ++k) {
+          mag += std::fabs(static_cast<double>(x[static_cast<std::size_t>(t) * in + k]) *
+                           W[static_cast<std::size_t>(o) * in + k]);
+        }
+        const float c = want[static_cast<std::size_t>(t) * out + o];
+        const double ulp = std::nextafter(std::fabs(c), INFINITY) - std::fabs(c);
+        const double err = std::fabs(static_cast<double>(got[static_cast<std::size_t>(t) * out + o]) - c);
+        within = within && err <= gamma * mag + ulp;
+      }
+    }
+    CHECK(within);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+    CHECK(false);
+  }
+}
+
+TEST(cuda_matmul_rejects_bad_arguments) {
+  float buf[16] = {};
+  int threw = 0;
+  try { llm::cuda::matmul(buf, buf, 1, 0, 1, buf + 8); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::matmul(buf, nullptr, 1, 4, 1, buf + 8); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::matmul(buf, buf, 2, 4, 2, buf + 2); } catch (const std::invalid_argument&) { ++threw; }  // overlap
+  // T above the grid limit: x and y must not overlap, or the overlap check fires first.
+  // The buffer is only used for its addresses; nothing is launched or read.
+  std::vector<float> big(140000);
+  try {
+    llm::cuda::matmul(big.data(), big.data(), 70000, 1, 1, big.data() + 70000);
+  } catch (const std::invalid_argument& e) {
+    threw += contains(e.what(), "T too large") ? 1 : 0;
+  }
+  CHECK(threw == 4);
+  llm::cuda::matmul(buf, buf, 0, 4, 1, buf + 8);  // T == 0: no launch
+}
+
 // llm::cuda::silu_mul against llm::cpu::silu_mul within the D23 bound (4 ULP for
 // |gate| <= 20), out of place and into gate's buffer. Also runs under compute-sanitizer.
 TEST(cuda_silu_mul_matches_cpu_within_bound) {

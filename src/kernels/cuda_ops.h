@@ -38,4 +38,15 @@ void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* o
 // is a tiny subnormal: an absolute error below 1e-37 (D23).
 void silu_mul(const float* gate, const float* up, int64_t n, float* out);
 
+// Linear layer without bias, as llm::cpu::matmul, in fp32 (D24):
+//   y[t, o] = sum_k x[t, k] * W[o, k]
+//   x: [T, in]   W: [out, in] (HF layout)   y: [T, out]   (all on the device)
+// One warp per output. Lane j accumulates k = j, j+32, ... in order with fma; the 32
+// partial sums are added in a 5-step shuffle tree. Every operation is round-to-nearest,
+// so the result is fixed by the source (tools/matmul_fp32_model.py repeats it bit for
+// bit). Each output is computed the same way whatever T is (decode == prefill).
+// Argument checks and messages are llm::cpu::check_matmul's; y must not overlap x.
+// T must be at most 65535 (the grid's y limit).
+void matmul(const float* x, const float* W, int T, int in, int out, float* y);
+
 }  // namespace llm::cuda

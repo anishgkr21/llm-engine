@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 3  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 4  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -63,6 +63,7 @@ class CudaOps:
         lib.llm_cuda_embed.argtypes = [_F32, _c_int, _c_int, _I32, _c_int, _F32]
         lib.llm_cuda_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
         lib.llm_cuda_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
+        lib.llm_cuda_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
         if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
             raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
         self.lib = lib
@@ -100,6 +101,15 @@ class CudaOps:
             out = np.empty_like(gate)
         self._check(self.lib.llm_cuda_silu_mul(gate, up, gate.size, out))
         return out
+
+    def matmul(self, x: np.ndarray, W: np.ndarray) -> np.ndarray:
+        """x [T, in], W [out, in] -> x @ W.T, shape [T, out]."""
+        x = np.ascontiguousarray(x, dtype=np.float32)
+        W = np.ascontiguousarray(W, dtype=np.float32)
+        assert x.ndim == 2 and W.ndim == 2 and x.shape[1] == W.shape[1], (x.shape, W.shape)
+        y = np.empty((x.shape[0], W.shape[0]), dtype=np.float32)
+        self._check(self.lib.llm_cuda_matmul(x, W, x.shape[0], x.shape[1], W.shape[0], y))
+        return y
 
 
 def cuda_exe(name: str) -> Path:

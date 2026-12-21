@@ -69,21 +69,40 @@ def _round_f32(q: Fraction) -> np.float32:
     return F32(min(cands, key=lambda v: (abs(Fraction(float(v)) - q), int(F32(v).view(np.uint32)) & 1)))
 
 
-def fma_sq(a: np.ndarray, c: np.ndarray) -> np.ndarray:
-    """round_f32(a*a + c) exactly. a*a is exact in double (24+24 <= 53 bits); the double
-    add can round, and that only changes the fp32 result when the double sum lands exactly
-    on an fp32 midpoint, so those few cases are redone in exact rational arithmetic."""
-    a64, c64 = a.astype(np.float64), c.astype(np.float64)
-    p = a64 * a64
-    s = p + c64
-    bb = s - p
-    err = (p - (s - bb)) + (c64 - bb)  # TwoSum: s + err == p + c exactly
-    r = s.astype(F32)
-    r64 = r.astype(np.float64)
-    other = np.where(s > r64, np.nextafter(r, F32(np.inf)), np.nextafter(r, F32(-np.inf))).astype(np.float64)
-    for idx in zip(*np.nonzero((err != 0) & ((s - r64) == (other - s)))):
-        r[idx] = _round_f32(Fraction(float(p[idx])) + Fraction(float(c64[idx])))
+def fma32(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """round_f32(a*b + c) exactly, elementwise with broadcasting: an fp32 fused multiply-add.
+    a*b is exact in double (24+24 <= 53 bits), so s = a*b + c rounds at most once, in
+    double. Rounding s to fp32 then gives the correctly rounded fp32 result, unless that
+    double rounding happened AND s sits exactly on an fp32 midpoint (round-half-even would
+    then decide, but the exact sum was just off it), or lies in the fp32 subnormal range,
+    where the grid is different. A double whose low 29 mantissa bits are 1000...0 is an
+    fp32 midpoint. Only those candidates get the TwoSum test of whether the add rounded,
+    and only the ones that did are redone in exact rational arithmetic. (Weights from bf16
+    have 8 significant bits, so exact midpoints, true ties, are common in real matmuls;
+    round-half-even already handles them.) inf and NaN follow double arithmetic (the NaN
+    payload is not modelled)."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        p = np.asarray(a, np.float64) * np.asarray(b, np.float64)  # 0 * inf is NaN, as in fp32
+        s = p + np.asarray(c, np.float64)
+        r = s.astype(F32)
+    low = s.view(np.int64) & ((1 << 29) - 1)
+    mag = np.abs(s)
+    cand = (((low == (1 << 28)) | (mag < 2.0 ** -126)) & (mag < 2.0 ** 128) & (s != 0)) & np.isfinite(s)
+    if cand.any():
+        idx = np.nonzero(cand)
+        ps = np.broadcast_to(p, s.shape)[idx]
+        cs = np.broadcast_to(np.asarray(c, np.float64), s.shape)[idx]
+        ss = s[idx]
+        bb = ss - ps
+        err = (ps - (ss - bb)) + (cs - bb)  # TwoSum: ss + err == ps + cs exactly
+        for k in np.nonzero(err != 0)[0]:
+            r[tuple(i[k] for i in idx)] = _round_f32(Fraction(float(ps[k])) + Fraction(float(cs[k])))
     return r
+
+
+def fma_sq(a: np.ndarray, c: np.ndarray) -> np.ndarray:
+    """round_f32(a*a + c): the RMSNorm kernel's sum-of-squares step."""
+    return fma32(a, a, c)
 
 
 def model_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float, fma: bool = True):
