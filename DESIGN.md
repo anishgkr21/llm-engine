@@ -620,3 +620,17 @@ Approved 2026-12-21, before anything was measured: warp per output with the shuf
   - **Every CUDA test path was driven with a stand-in GPU** that returns the model's output (on real matmuls: the model on the sampled columns, the CPU op elsewhere). Every test passes, including both models' real matmuls. A flipped bit fails each random case with the "stop" message.
   - The stand-in's numbers are not measurements and are not recorded.
   - **The kernel has not been compiled by nvcc;** the next T4 run is its first.
+- **Status: T4 run at `1b711f1` (2026-12-21), passed.** This was the first nvcc build of the kernel. Clean build; `run_cuda_tests` under memcheck ran 16 tests, 0 failed, with 0 errors and 0 bytes leaked; pytest gave **201 passed**, 0 failed (RESULTS section 16).
+  - **Rule 1 held everywhere:** `bits_off_model` is 0 in all 12 random cases, in every real matmul (113 for Llama, 155 for TinyLlama, 256 sampled columns × every row), and in the C++ test.
+  - **Rule 2 held with a wide margin:** at most 0.223 of the bound on the small random cases and 0.123 on real data (TinyLlama `layer00.k`).
+  - **k_eff vs n vs √n.**
+    - On random data k_eff is at most 1.04, far below √n (8.31 at in = 2048).
+    - On real data the per-projection medians are 0.96 to 3.85. gate, up and TinyLlama's q are the highest (3.3 to 3.9); v and o_proj are the lowest (0.96 to 1.21).
+    - One matmul exceeds √n: Llama `layer01.down` at 25.78, against √n = 16.16 and n = 261, so 0.098 of the bound.
+    - Likely cause (unconfirmed): the same as RMSNorm's BOS row (D23). A few huge inputs dominate Σ|x·w|, so the roundings don't average. Layer-1 down_proj is where Llama's massive activations arise. The report doesn't give the worst element's row or terms, so this is not checked.
+    - This is the case the D23 lesson warned about: a gate set at a "typical" √n-based margin would have failed here, on correct code.
+  - **err/ref (reported, not gated).**
+    - Against the CPU op it is at most 6.3e-07 on real data. Against HF it is at most 1.27e-06, both on Llama `layer01.down`.
+    - The cancelling random case reaches 8.7e+07, as designed. That is why err/ref is not a gate for matmul.
+  - **Time:** the two real-activation tests took 481.5 s of the 581.44 s pytest run, nearly all of it the host-side model. If GPU runs become too slow, the first lever is fewer sampled columns, not a weaker rule.
+  - **Every other report** is byte-identical to `498fedf`'s, apart from the environment and the weight-upload rate.
