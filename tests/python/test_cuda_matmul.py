@@ -10,7 +10,9 @@ The rule (approved 2026-12-21, set before measuring):
      because dot products cancel.
   No err/ref gate: err/ref (vs the CPU op, and vs HF on real activations) is reported, as
   is k_eff = max |y_gpu - y_exact| / (u * sum |x*w|), the effective number of roundings,
-  next to its bound n.
+  next to its bound n. For the element where k_eff peaks the report gives its row t and
+  output column o, and top3%: the share of sum |x*w| held by the 3 largest terms (high
+  when a few huge inputs dominate, so the roundings cannot average out; D24).
 Also: bit-identical on repeated runs, a row computed alone equals the same row in a batch
 (decode == prefill), special values follow the model, bad arguments get the CPU's messages.
 Without the CUDA build these skip; with LLM_CUDA=1 they fail.
@@ -33,11 +35,25 @@ pytestmark = pytest.mark.cuda
 SHAPES = [(7, 2048, 2048), (7, 2048, 512), (5, 2048, 8192), (5, 8192, 2048), (1, 2048, 2048),
           (3, 5, 7), (1, 1, 1), (2, 31, 9), (2, 33, 257), (92, 100, 7), (1, 2048, 1)]
 HEADER = (f"{'case':30} {'bits_off_model':>14} {'n':>4} {'max_err/allowed':>15} {'k_eff':>8} "
-          f"{'sqrt(n)':>7} {'err/ref_vs_cpu':>14}")
+          f"{'sqrt(n)':>7} {'k_eff_at(t,o)':>13} {'top3%':>6} {'err/ref_vs_cpu':>14}")
 
 
 def bits_off(gpu: np.ndarray, model: np.ndarray) -> int:
     return int(np.count_nonzero(gpu.view(np.uint32) != model.view(np.uint32)))
+
+
+def worst_k_eff(gpu, exact, mag, x, W):
+    """k_eff, the (t, o) where it peaks, and the % of that element's sum |x*w| held by
+    its 3 largest terms."""
+    pos = mag > 0
+    if not pos.any():
+        return 0.0, "-", 0.0
+    k = np.zeros_like(mag)
+    k[pos] = np.abs(gpu.astype(np.float64) - exact)[pos] / (U * mag[pos])
+    t, o = np.unravel_index(int(np.argmax(k)), k.shape)
+    terms = np.abs(x[t].astype(np.float64) * W[o].astype(np.float64))
+    top3 = 100.0 * float(np.sort(terms)[-3:].sum() / terms.sum())
+    return float(k[t, o]), f"{t},{o}", top3
 
 
 def check(gpu, cpu, x, W, model, label, cols=None):
@@ -47,10 +63,9 @@ def check(gpu, cpu, x, W, model, label, cols=None):
     ratio = float((err / allowed_error(mag, cpu, x.shape[1])).max())
     sub = gpu if cols is None else gpu[:, cols]
     off = bits_off(sub, model)
-    pos = mag > 0
-    k_eff = float((np.abs(gpu.astype(np.float64) - exact)[pos] / (U * mag[pos])).max()) if pos.any() else 0.0
+    k_eff, at, top3 = worst_k_eff(gpu, exact, mag, x, W)
     n = roundings(x.shape[1])
-    cols_txt = (f"{off:14d} {n:4d} {ratio:15.3f} {k_eff:8.2f} {np.sqrt(n):7.2f} "
+    cols_txt = (f"{off:14d} {n:4d} {ratio:15.3f} {k_eff:8.2f} {np.sqrt(n):7.2f} {at:>13} {top3:6.1f} "
                 f"{max_errors(gpu, cpu)[2]:14.3e}")
     return f"{label:30} {cols_txt}", off, ratio
 

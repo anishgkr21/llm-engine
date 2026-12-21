@@ -593,7 +593,7 @@ Approved 2026-12-21, before anything was measured: warp per output with the shuf
   - **Where it comes from.** It is the standard worst case for a sum in which each term passes through at most n roundings: the lane's fmas (the first rounds the product), then the 5 tree levels. The CPU op adds at most half an ULP, plus a double-precision error far below it; one full ULP covers both.
   - **Why Σ|x·w| and not |y|.** A dot product can cancel: a small y can still carry the rounding error of large terms. So a ULP bound, or err/ref, is the wrong tool for matmul. The random test includes a case built to cancel (x = [a, −a], W rows = [w, w]): every exact y is 0, while the terms are large.
   - **No err/ref gate.** The bound divided by max|y| can legitimately exceed 1e-6, and HF's own fp32 matmul reached 8.2e-7 (D13). err/ref is reported against the CPU op and against HF.
-- **Also reported: k_eff** = max |y_gpu − y_exact| / (u·Σ|x·w|), the effective number of roundings, next to its bound n and to √n, the typical size of a random walk. It shows how far real data sits from the worst case, without turning a measured margin into a gate (the D23 lesson).
+- **Also reported: k_eff** = max |y_gpu − y_exact| / (u·Σ|x·w|), the effective number of roundings, next to its bound n and to √n, the typical size of a random walk. It shows how far real data sits from the worst case, without turning a measured margin into a gate (the D23 lesson). Since batch 14 the reports also give, for the element where k_eff peaks, its row and column (`k_eff_at(t,o)`) and `top3%`, the share of that element's Σ|x·w| held by its 3 largest terms. A high top3% means a few huge inputs dominate, so the roundings cannot average out.
 - **The model itself is tested** (`tests/python/test_matmul_model.py`, fast, no GPU):
   - `fma32` equals exact rational arithmetic rounded once, on 4,000 triples including near-total cancellation and fp32-subnormal results;
   - `model_matmul` equals a separately written scalar implementation in exact rationals, lane by lane and step by step through the tree;
@@ -627,7 +627,7 @@ Approved 2026-12-21, before anything was measured: warp per output with the shuf
     - On random data k_eff is at most 1.04, far below √n (8.31 at in = 2048).
     - On real data the per-projection medians are 0.96 to 3.85. gate, up and TinyLlama's q are the highest (3.3 to 3.9); v and o_proj are the lowest (0.96 to 1.21).
     - One matmul exceeds √n: Llama `layer01.down` at 25.78, against √n = 16.16 and n = 261, so 0.098 of the bound.
-    - Likely cause (unconfirmed): the same as RMSNorm's BOS row (D23). A few huge inputs dominate Σ|x·w|, so the roundings don't average. Layer-1 down_proj is where Llama's massive activations arise. The report doesn't give the worst element's row or terms, so this is not checked.
+    - Likely cause (unconfirmed): the same as RMSNorm's BOS row (D23). A few huge inputs dominate Σ|x·w|, so the roundings don't average. Layer-1 down_proj is where Llama's massive activations arise. The report doesn't give the worst element's row or terms, so this is not checked. Batch 14 adds both to the reports (`k_eff_at(t,o)`, `top3%`), so the next T4 run can confirm or refute it.
     - This is the case the D23 lesson warned about: a gate set at a "typical" √n-based margin would have failed here, on correct code.
   - **err/ref (reported, not gated).**
     - Against the CPU op it is at most 6.3e-07 on real data. Against HF it is at most 1.27e-06, both on Llama `layer01.down`.
