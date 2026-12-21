@@ -2,12 +2,15 @@
 (DESIGN.md D23, the 5-ULP miss at f1e7a38).
 
 The kernel (src/kernels/cuda_ops.cu) computes, per row, with 256 threads:
-  thread t:  s = fma(x[i], x[i], s) for i = t, t+256, ...   (nvcc contracts `s += x*x`)
-  tree:      p[t] += p[t+k] for k = 128, 64, ..., 1
-  inv_rms  = 1 / sqrtf(p[0] / dim + eps)                      (IEEE-rounded sqrt and divide)
+  thread t:  s = fma(x[i], x[i], s) for i = t, t+256, ...
+  tree:      p[t] = p[t] + p[t+k] for k = 128, 64, ..., 1
+  inv_rms  = 1 / sqrt(p[0] / dim + eps)
   y[i]     = w[i] * (x[i] * inv_rms)
-every operation in fp32, round to nearest even. This file repeats that arithmetic exactly
-in numpy, so it runs without a GPU. `--no-fma` models plain multiply-then-add instead.
+every operation in fp32, round to nearest even. Since 2026-12-21 the kernel writes each
+operation as a round-to-nearest intrinsic (__fmaf_rn, __fadd_rn, __fdiv_rn, __fsqrt_rn,
+__fmul_rn), so this arithmetic is fixed by its source. This file repeats it exactly in
+numpy, so it runs without a GPU, and tests/python/test_cuda_rmsnorm.py requires the GPU to
+equal it bit for bit. model_rmsnorm(fma=False) models plain multiply-then-add instead.
 
 What it reports (build/reports/rmsnorm_fp32_model.txt):
   1. The D23 random cases through the model. With --t4-reports DIR, each row is compared

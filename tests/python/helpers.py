@@ -99,7 +99,9 @@ def max_errors(actual: np.ndarray, ref: np.ndarray) -> tuple[float, float, float
 REPORTS_DIR = Path(__file__).resolve().parents[2] / "build" / "reports"
 
 # A fp32 CUDA kernel vs its CPU op (which sums in double, D11): approved bound (D23).
-# HF's own fp32 RMSNorm is up to 3 ULP from exact (RESULTS section 2).
+# GPU_MAX_ULP is SiLU-multiply's ULP bound. RMSNorm instead uses worst_case_ulp(dim) from
+# tools/rmsnorm_fp32_model.py plus a bitwise check against that model (D23, 2026-12-21).
+# GPU_MAX_REL applies to both.
 GPU_MAX_ULP = 4
 GPU_MAX_REL = 1e-6
 

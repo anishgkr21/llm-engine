@@ -37,14 +37,18 @@ __global__ void embed_kernel(const float* __restrict__ table, int dim, const int
 }
 
 // RMSNorm: one block per row, 256 threads (D23).
-// 1. Each thread sums the squares of elements i, i+256, ... in fp32 (nvcc fuses
-//    sum + x*x into one fma, which rounds once instead of twice).
+// 1. Each thread sums the squares of elements i, i+256, ... in fp32 with fma (one
+//    rounding per element: the first fma rounds the square itself).
 // 2. The 256 partial sums are added in a tree in shared memory: 128 threads add pairs,
 //    then 64, ..., then 1. __syncthreads() between steps, so no thread reads a partial
 //    sum before the thread writing it has finished. The order is fixed, so the result
 //    is the same on every run.
-// 3. Every thread reads the total and computes the same inv_rms (correctly rounded
-//    sqrtf and division: no fast-math), then scales its own elements in HF's order.
+// 3. Every thread reads the total and computes the same inv_rms, then scales its own
+//    elements in HF's order: w * (x * inv_rms).
+// Every fp32 operation is an explicit round-to-nearest intrinsic (__fmaf_rn, __fadd_rn,
+// __fdiv_rn, __fsqrt_rn, __fmul_rn). The arithmetic is then fixed by the source, not by
+// nvcc's contraction or precision flags, and tools/rmsnorm_fp32_model.py repeats it bit
+// for bit; the tests require the GPU to equal that model exactly (D23).
 // In place (out == x) is safe: every read for the sum happens before the first barrier,
 // and in step 3 each element is read and then written by the same thread. So x and
 // out carry no __restrict__.
@@ -54,16 +58,17 @@ __global__ void rmsnorm_kernel(const float* x, const float* w, int dim, float ep
   float* yr = out + static_cast<int64_t>(blockIdx.x) * dim;
 
   float sum = 0.0f;
-  for (int i = threadIdx.x; i < dim; i += blockDim.x) sum += xr[i] * xr[i];
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) sum = __fmaf_rn(xr[i], xr[i], sum);
   partial[threadIdx.x] = sum;
   __syncthreads();
   for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
-    if (static_cast<int>(threadIdx.x) < stride) partial[threadIdx.x] += partial[threadIdx.x + stride];
+    if (static_cast<int>(threadIdx.x) < stride) partial[threadIdx.x] = __fadd_rn(partial[threadIdx.x], partial[threadIdx.x + stride]);
     __syncthreads();
   }
 
-  const float inv_rms = 1.0f / sqrtf(partial[0] / static_cast<float>(dim) + eps);
-  for (int i = threadIdx.x; i < dim; i += blockDim.x) yr[i] = w[i] * (xr[i] * inv_rms);
+  const float mean_sq = __fdiv_rn(partial[0], static_cast<float>(dim));
+  const float inv_rms = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(mean_sq, eps)));
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) yr[i] = __fmul_rn(w[i], __fmul_rn(xr[i], inv_rms));
 }
 
 // SiLU-multiply: one thread per element, 64-bit index (n reaches T * hidden_dim).

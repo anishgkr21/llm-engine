@@ -231,22 +231,50 @@ TEST(cuda_embed_rejects_bad_arguments) {
   llm::cuda::embed(&dummy, 4, 4, nullptr, 0, &dummy);  // T == 0: nothing to do, no launch
 }
 
-// llm::cuda::rmsnorm against llm::cpu::rmsnorm within the D23 bound (4 ULP), out of
-// place and in place on the device. Small, so it also runs under compute-sanitizer.
-TEST(cuda_rmsnorm_matches_cpu_within_bound) {
+// Host copy of the RMSNorm kernel's arithmetic (D23, tools/rmsnorm_fp32_model.py): the
+// same fp32 operations in the same order. Each ISO C++ float operation on x86-64 rounds
+// once to nearest (SSE; GCC does not contract a*b+c in ISO mode), and std::fma rounds
+// once, so the kernel, written with round-to-nearest intrinsics, must equal it bit for bit.
+std::vector<float> rmsnorm_model(const std::vector<float>& x, const std::vector<float>& w, int T, int dim,
+                                 float eps) {
+  constexpr int kThreads = 256;  // the kernel's block size (kNormThreads in cuda_ops.cu)
+  std::vector<float> y(x.size());
+  for (int t = 0; t < T; ++t) {
+    const float* xr = x.data() + static_cast<std::size_t>(t) * dim;
+    float partial[kThreads];
+    for (int k = 0; k < kThreads; ++k) {
+      float s = 0.0f;
+      for (int i = k; i < dim; i += kThreads) s = std::fma(xr[i], xr[i], s);
+      partial[k] = s;
+    }
+    for (int stride = kThreads / 2; stride > 0; stride /= 2) {
+      for (int k = 0; k < stride; ++k) partial[k] = partial[k] + partial[k + stride];
+    }
+    const float inv_rms = 1.0f / std::sqrt(partial[0] / static_cast<float>(dim) + eps);
+    for (int i = 0; i < dim; ++i) y[static_cast<std::size_t>(t) * dim + i] = w[i] * (xr[i] * inv_rms);
+  }
+  return y;
+}
+
+// llm::cuda::rmsnorm equals the host model bit for bit, and is within the D23 worst-case
+// bound of llm::cpu::rmsnorm: worst_case_ulp(257) = 10 ULP. Out of place and in place on
+// the device. Small, so it also runs under compute-sanitizer.
+TEST(cuda_rmsnorm_matches_model_bitwise_and_cpu_within_bound) {
   const int T = 3, dim = 257;  // 257: one element into a second 256-thread pass
   std::vector<float> x(static_cast<std::size_t>(T) * dim), w(dim);
   for (std::size_t i = 0; i < x.size(); ++i) x[i] = std::sin(0.37f * static_cast<float>(i)) * 3.0f;
   for (int i = 0; i < dim; ++i) w[i] = 0.5f + 0.01f * static_cast<float>(i);
   std::vector<float> want(x.size());
   llm::cpu::rmsnorm(x.data(), w.data(), T, dim, 1e-5f, want.data());
+  const std::vector<float> model = rmsnorm_model(x, w, T, dim, 1e-5f);
   try {
     llm::DeviceBuffer d_x = upload(x), d_w = upload(w), d_out(x.size() * sizeof(float));
     llm::cuda::rmsnorm(d_x.as<const float>(), d_w.as<const float>(), T, dim, 1e-5f, d_out.as<float>());
     const std::vector<float> got = download<float>(d_out);
+    CHECK(std::memcmp(got.data(), model.data(), got.size() * sizeof(float)) == 0);
     int64_t worst = 0;
     for (std::size_t i = 0; i < got.size(); ++i) worst = std::max(worst, ulp_distance(got[i], want[i]));
-    CHECK(worst <= 4);
+    CHECK(worst <= 10);
     llm::cuda::rmsnorm(d_x.as<const float>(), d_w.as<const float>(), T, dim, 1e-5f, d_x.as<float>());  // in place
     const std::vector<float> in_place = download<float>(d_x);
     CHECK(std::memcmp(in_place.data(), got.data(), got.size() * sizeof(float)) == 0);

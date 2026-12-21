@@ -458,6 +458,7 @@ Approved 2026-12-19, with the bound below, before anything was measured.
   - **Why two measures:** err/ref alone hides large relative errors on small outputs; ULP alone says nothing about where the errors sit in a row.
   - **Also reported:** ULPs against an exact float64 computation, and the error against HF on real activations.
   - **If a measurement exceeds the bound,** we write down why before changing anything (D13).
+  - **Superseded for RMSNorm (2026-12-21):** RMSNorm missed 4 ULP on the T4. It now must equal its fp32 model bit for bit and stay within `worst_case_ulp(dim)` of the CPU op (the decision at the end of this entry). The 4-ULP bound still applies to SiLU-multiply.
 - **Compiler settings.** No `--use_fast_math`. nvcc's defaults give correctly rounded `sqrtf` and division, and `expf` within 2 ULP. Contraction of `a*b + c` into one fused multiply-add stays on: it rounds once instead of twice, which only makes results more accurate. It does mean the GPU's sum of squares is not the same expression as a naive fp32 loop.
 - **RMSNorm kernel (12a, `llm::cuda::rmsnorm`).** One block per row, 256 threads.
   - Each thread sums the squares of elements `i`, `i+256`, … in fp32.
@@ -530,3 +531,22 @@ Approved 2026-12-19, with the bound below, before anything was measured.
   - **5 ULP is within what this fp32 algorithm permits** (worst case 12), and the model produces it on activation-like rows. The approved 4 came from HF's random-input measurement, not from an analysis of this kernel, and it was too tight for it.
   - **One question is open.** Under the model, 5-ULP rows are rare: 2 in about 687,000 sampled rows. At that rate, a 5 in the T4's 7,581 rows has about a 2% chance. So either the T4 met an unlucky row, or the GPU's inv_rms is less accurate than the model's. Only a bitwise comparison of the GPU with the model on real activations, run on the T4, can tell the two apart.
   - The next step (a new bound or a kernel change) is proposed separately and waits for approval.
+- **Decision (approved 2026-12-21): a bitwise model check plus the analytic bound.** This replaces the 4-ULP bound for RMSNorm. SiLU keeps 4 ULP.
+  - **The kernel's arithmetic is written out.** Every fp32 operation is an explicit round-to-nearest intrinsic: `__fmaf_rn` for the sum of squares, `__fadd_rn` in the tree, `__fdiv_rn` and `__fsqrt_rn` for inv_rms, `__fmul_rn` for both scalings. The result then depends only on the source, not on nvcc's contraction or precision flags. These are the operations nvcc should already have emitted, so the accuracy is not expected to change.
+  - **Rule 1: bit for bit equal to the fp32 model** (`model_rmsnorm` in `tools/rmsnorm_fp32_model.py`), on every random case and every real norm of both models. This is the correctness check. Any wrong index, missing barrier or change of order shows up at once, with no tolerance to argue about. **If it fails on the T4, we stop:** the analysis would not describe what the GPU executes, and the next step is reading the compiled code (SASS).
+  - **Rule 2: against the CPU op, at most `worst_case_ulp(dim)` ULP** (12 at dim 2048) **and err/ref ≤ 1e-6.** This is the accuracy check. It is the derived worst case above, not a measured margin. err/ref stays at 1e-6: the analysis bounds the relative error by about 13u ≈ 7.7e-7.
+  - **Why this rather than fp64 accumulation.** fp64 would make about 3 ULP provable, but 5 ULP is not a defect of fp32: HF's own RMSNorm reaches 4 on real activations. Phase 3 rewrites this kernel anyway, and a bitwise model plus a derived bound carries over to the rewrite. fp64's cost on the T4 (1/32 rate) was not measured.
+  - **The reports now give, for the worst element of each real norm,** the shared/elem/cpu split, the row's sum and inv_rms errors, the mantissa, and HF's ULP against the CPU op at that element and over its row. Those were the values the `f1e7a38` run could not supply.
+  - **Tests.**
+    - `test_cuda_rmsnorm.py`: both rules on the random cases and on every real norm. The report gains `bits_off_model` and `bound` columns.
+    - `test_rmsnorm_model.py` (fast, no GPU), which checks the model itself, since it is now an oracle:
+      - its fma equals exact rational arithmetic rounded once, on 4,000 pairs spread over exponents;
+      - its rounding breaks ties to even;
+      - it stays within `worst_case_ulp(dim)` of the CPU op on the CUDA test's cases;
+      - `worst_case_ulp` gives D23's values.
+    - C++ `cuda_rmsnorm_matches_model_bitwise_and_cpu_within_bound`: a host copy of the arithmetic (`std::fma` and ISO C++ float operations, each rounded once; the build has no `-march` or contraction). The device must equal it bit for bit, and be within 10 ULP (`worst_case_ulp(257)`) of the CPU op, under `compute-sanitizer`.
+  - **Checked on the dev PC (no GPU):**
+    - The default build passes CTest. The fast suite gives 150 passed and 33 skipped (the CUDA tests).
+    - `test_cuda.cpp` compiles against a stub `cuda_runtime.h` with `-Wall -Wextra -Wpedantic`.
+    - Every new test path was driven with a stand-in GPU that returns the model's output: all pass on the random cases and on both models' real norms. A single flipped bit fails with the "stop" message.
+    - **The kernel with intrinsics has not been compiled by nvcc;** the next T4 run is its first.
