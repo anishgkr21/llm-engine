@@ -20,6 +20,8 @@
 #include "runtime/cuda_check.h"
 #include "runtime/device.h"
 #include "runtime/device_buffer.h"
+#include "runtime/device_kv_cache.h"
+#include "runtime/kv_cache.h"
 #include "test_framework.h"
 
 namespace {
@@ -422,6 +424,58 @@ TEST(cuda_rope_rejects_bad_arguments) {
   try { llm::cuda::rope_apply(buf, 1, 1, 2, nullptr, buf); } catch (const std::invalid_argument&) { ++threw; }
   CHECK(threw == 3);
   llm::cuda::rope_apply(nullptr, 0, 1, 2, nullptr, nullptr);  // T == 0: no launch
+}
+
+// llm::DeviceKVCache against llm::KVCache (D25 14b): the same writes from device rows read
+// back bit-identical, and the same bad calls throw the same messages. Also under memcheck.
+TEST(cuda_kv_cache_matches_cpu_cache) {
+  const int n_layers = 2, max_seq = 9, n_kv = 2, hd = 4, kv_dim = n_kv * hd;
+  try {
+    llm::DeviceKVCache g(n_layers, max_seq, n_kv, hd);
+    llm::KVCache c(n_layers, max_seq, n_kv, hd);
+    CHECK(g.bytes() == c.bytes());
+    std::vector<float> rows(static_cast<std::size_t>(5) * kv_dim);
+    int pos = 0;
+    for (const int T : {5, 1, 1, 0}) {  // prefill, two decode steps, an empty write
+      for (int layer = 0; layer < n_layers; ++layer) {
+        for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<float>(i) * 0.5f - layer - pos;
+        llm::DeviceBuffer d_k = upload(rows);
+        std::vector<float> neg(rows);
+        for (float& f : neg) f = -f;
+        llm::DeviceBuffer d_v = upload(neg);
+        g.write(layer, pos, T, d_k.as<const float>(), d_v.as<const float>());
+        c.write(layer, pos, T, rows.data(), neg.data());
+      }
+      g.advance(T);
+      c.advance(T);
+      pos += T;
+    }
+    CHECK(g.length() == 7 && c.length() == 7);
+    for (int layer = 0; layer < n_layers; ++layer) {
+      std::vector<float> k(static_cast<std::size_t>(7) * kv_dim), v(k.size());
+      g.read(layer, 0, 7, k.data(), v.data());
+      CHECK(std::memcmp(k.data(), c.k(layer, 0), k.size() * sizeof(float)) == 0);
+      CHECK(std::memcmp(v.data(), c.v(layer, 0), v.size() * sizeof(float)) == 0);
+    }
+    // Bad calls: the same exception message from both caches, and nothing written.
+    auto message = [](auto&& f) -> std::string {
+      try { f(); } catch (const std::invalid_argument& e) { return e.what(); }
+      return "no exception";
+    };
+    float host[8] = {};
+    const float* dev = g.k(0, 0);  // any device address: nothing is copied before the checks
+    CHECK(message([&] { g.write(0, 3, 1, dev, dev); }) == message([&] { c.write(0, 3, 1, host, host); }));
+    CHECK(message([&] { g.write(0, 7, 3, dev, dev); }) == message([&] { c.write(0, 7, 3, host, host); }));
+    CHECK(message([&] { g.write(2, 7, 1, dev, dev); }) == message([&] { c.write(2, 7, 1, host, host); }));
+    CHECK(message([&] { g.advance(3); }) == message([&] { c.advance(3); }));
+    CHECK(message([&] { g.read(0, 5, 3, host, host); }) == message([&] { c.layout().check_read(0, 5, 3, host, host); }));
+    CHECK(message([&] { llm::DeviceKVCache bad(1, 0, 1, 1); }) == message([&] { llm::KVCache bad(1, 0, 1, 1); }));
+    CHECK(message([&] { g.advance(0); }) == "no exception");
+    CHECK(g.length() == 7);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+    CHECK(false);
+  }
 }
 
 // llm::cuda::silu_mul against llm::cpu::silu_mul within the D23 bound (4 ULP for

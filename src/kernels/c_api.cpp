@@ -174,13 +174,7 @@ int llm_kv_cache_read(const llm_kv_cache* cache, int layer, int start_pos, int n
   return guarded([&] {
     if (!cache) throw std::invalid_argument("kv_cache: null handle");
     const llm::KVCache& c = cache->cache;
-    if (start_pos < 0 || n < 0 || start_pos + n > c.length()) {
-      throw std::invalid_argument("kv_cache: read of positions " + std::to_string(start_pos) +
-                                  ".." + std::to_string(start_pos + n - 1) + " past length " +
-                                  std::to_string(c.length()));
-    }
-    if (n == 0) return;
-    if (!k_out || !v_out) throw std::invalid_argument("kv_cache: null pointer");
+    if (!c.layout().check_read(layer, start_pos, n, k_out, v_out)) return;  // the GPU cache's checks too
     const size_t bytes = static_cast<size_t>(n) * c.kv_dim() * sizeof(float);
     std::memcpy(k_out, c.k(layer, start_pos), bytes);
     std::memcpy(v_out, c.v(layer, start_pos), bytes);

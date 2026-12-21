@@ -124,6 +124,7 @@ if(LLM_CUDA)
     src/runtime/device.cu
     src/model/gpu_weights.cpp      # weight upload (D22)
     src/kernels/cuda_ops.cu        # CUDA ops: embedding lookup (D22)
+    src/runtime/device_kv_cache.cpp  # KV cache in GPU memory (D25)
   )
   target_include_directories(llm_cuda PUBLIC src)
   target_link_libraries(llm_cuda PUBLIC llm_core CUDA::cudart)

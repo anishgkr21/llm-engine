@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 5
+#define LLM_CUDA_ABI_VERSION 6
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -47,6 +47,22 @@ LLM_CUDA_API int llm_cuda_matmul(const float* x, const float* W, int T, int in, 
  * with x, so the kernel reads exactly the host's bits. */
 LLM_CUDA_API int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim, const float* cos,
                                      const float* sin);
+
+/* KV cache in GPU memory (opaque handle around llm::DeviceKVCache, D25), with the same
+ * functions, rules and messages as llm_kv_cache in c_api.h. write takes HOST rows
+ * [T, n_kv_heads*head_dim]: they are checked, copied to a device buffer, then written with
+ * the engine's device-to-device copy. read copies filled positions back to the host. */
+typedef struct llm_cuda_kv_cache llm_cuda_kv_cache;
+LLM_CUDA_API int llm_cuda_kv_cache_create(int n_layers, int max_seq, int n_kv_heads, int head_dim,
+                                          llm_cuda_kv_cache** out);
+LLM_CUDA_API void llm_cuda_kv_cache_destroy(llm_cuda_kv_cache* cache);
+LLM_CUDA_API int llm_cuda_kv_cache_write(llm_cuda_kv_cache* cache, int layer, int start_pos, int T,
+                                         const float* k, const float* v);
+LLM_CUDA_API int llm_cuda_kv_cache_advance(llm_cuda_kv_cache* cache, int T);
+LLM_CUDA_API int llm_cuda_kv_cache_length(const llm_cuda_kv_cache* cache); /* -1 for NULL */
+LLM_CUDA_API int64_t llm_cuda_kv_cache_bytes(const llm_cuda_kv_cache* cache); /* -1 for NULL */
+LLM_CUDA_API int llm_cuda_kv_cache_read(const llm_cuda_kv_cache* cache, int layer, int start_pos, int n,
+                                        float* k_out, float* v_out);
 
 #ifdef __cplusplus
 }

@@ -12,6 +12,7 @@
 #include "kernels/cuda_ops.h"
 #include "runtime/cuda_check.h"
 #include "runtime/device_buffer.h"
+#include "runtime/device_kv_cache.h"
 
 namespace {
 
@@ -48,6 +49,10 @@ llm::DeviceBuffer to_device(const void* host, std::size_t bytes) {
 }
 
 }  // namespace
+
+struct llm_cuda_kv_cache {
+  llm::DeviceKVCache cache;
+};
 
 extern "C" {
 
@@ -145,6 +150,51 @@ int llm_cuda_rope_apply(float* x, int T, int n_heads, int head_dim, const float*
     llm::cuda::rope_apply(d_x.as<float>(), T, n_heads, head_dim, d_cos.as<const float>(), d_sin.as<const float>());
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemcpy(x, d_x.get(), x_bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
+int llm_cuda_kv_cache_create(int n_layers, int max_seq, int n_kv_heads, int head_dim, llm_cuda_kv_cache** out) {
+  return guarded([&] {
+    if (!out) throw std::invalid_argument("kv_cache: null output pointer");
+    *out = nullptr;
+    *out = new llm_cuda_kv_cache{llm::DeviceKVCache(n_layers, max_seq, n_kv_heads, head_dim)};
+  });
+}
+
+void llm_cuda_kv_cache_destroy(llm_cuda_kv_cache* cache) { delete cache; }
+
+int llm_cuda_kv_cache_write(llm_cuda_kv_cache* cache, int layer, int start_pos, int T, const float* k,
+                            const float* v) {
+  return guarded([&] {
+    if (!cache) throw std::invalid_argument("kv_cache: null handle");
+    llm::DeviceKVCache& c = cache->cache;
+    // Checked on the host pointers first, so a bad call copies nothing.
+    if (!c.layout().check_write(layer, start_pos, T, k, v)) return;
+    const std::size_t bytes = static_cast<std::size_t>(T) * c.kv_dim() * sizeof(float);
+    const llm::DeviceBuffer d_k = to_device(k, bytes), d_v = to_device(v, bytes);
+    c.write(layer, start_pos, T, d_k.as<const float>(), d_v.as<const float>());
+    CUDA_CHECK(cudaDeviceSynchronize());
+  });
+}
+
+int llm_cuda_kv_cache_advance(llm_cuda_kv_cache* cache, int T) {
+  return guarded([&] {
+    if (!cache) throw std::invalid_argument("kv_cache: null handle");
+    cache->cache.advance(T);
+  });
+}
+
+int llm_cuda_kv_cache_length(const llm_cuda_kv_cache* cache) { return cache ? cache->cache.length() : -1; }
+
+int64_t llm_cuda_kv_cache_bytes(const llm_cuda_kv_cache* cache) {
+  return cache ? static_cast<int64_t>(cache->cache.bytes()) : -1;
+}
+
+int llm_cuda_kv_cache_read(const llm_cuda_kv_cache* cache, int layer, int start_pos, int n, float* k_out,
+                           float* v_out) {
+  return guarded([&] {
+    if (!cache) throw std::invalid_argument("kv_cache: null handle");
+    cache->cache.read(layer, start_pos, n, k_out, v_out);
   });
 }
 

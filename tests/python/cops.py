@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 5  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 6  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -65,6 +65,14 @@ class CudaOps:
         lib.llm_cuda_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
         lib.llm_cuda_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
         lib.llm_cuda_rope_apply.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
+        _h = ctypes.c_void_p
+        lib.llm_cuda_kv_cache_create.argtypes = [_c_int, _c_int, _c_int, _c_int, ctypes.POINTER(_h)]
+        lib.llm_cuda_kv_cache_destroy.argtypes, lib.llm_cuda_kv_cache_destroy.restype = [_h], None
+        lib.llm_cuda_kv_cache_write.argtypes = [_h, _c_int, _c_int, _c_int, _F32, _F32]
+        lib.llm_cuda_kv_cache_advance.argtypes = [_h, _c_int]
+        lib.llm_cuda_kv_cache_length.argtypes = [_h]
+        lib.llm_cuda_kv_cache_bytes.argtypes, lib.llm_cuda_kv_cache_bytes.restype = [_h], ctypes.c_int64
+        lib.llm_cuda_kv_cache_read.argtypes = [_h, _c_int, _c_int, _c_int, _F32, _F32]
         if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
             raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
         self.lib = lib
@@ -121,6 +129,10 @@ class CudaOps:
         assert out.shape == (T, n_heads * head_dim) and cos.shape == sin.shape == (T, head_dim)
         self._check(self.lib.llm_cuda_rope_apply(out, T, n_heads, head_dim, cos, sin))
         return out
+
+    def kv_cache(self, n_layers: int, max_seq: int, n_kv_heads: int, head_dim: int) -> "KVCache":
+        """The GPU cache, with the same Python interface as Ops.kv_cache."""
+        return KVCache(self, n_layers, max_seq, n_kv_heads, head_dim, prefix="llm_cuda_kv_cache_")
 
 
 def cuda_exe(name: str) -> Path:
@@ -358,39 +370,41 @@ class Ops:
 
 
 class KVCache:
-    """Owns an llm_kv_cache handle; use as a context manager (or call close())."""
+    """Owns an llm_kv_cache handle (or, with prefix "llm_cuda_kv_cache_", the GPU cache's
+    llm_cuda_kv_cache handle); use as a context manager (or call close())."""
 
-    def __init__(self, ops: Ops, n_layers: int, max_seq: int, n_kv_heads: int, head_dim: int):
+    def __init__(self, ops, n_layers: int, max_seq: int, n_kv_heads: int, head_dim: int,
+                 prefix: str = "llm_kv_cache_"):
         self.ops, self.kv_dim = ops, n_kv_heads * head_dim
+        self.fn = lambda name: getattr(ops.lib, prefix + name)
         self.handle = ctypes.c_void_p()
-        ops._check(ops.lib.llm_kv_cache_create(n_layers, max_seq, n_kv_heads, head_dim,
-                                               ctypes.byref(self.handle)))
+        ops._check(self.fn("create")(n_layers, max_seq, n_kv_heads, head_dim, ctypes.byref(self.handle)))
 
     def write(self, layer: int, start_pos: int, k_rows: np.ndarray, v_rows: np.ndarray) -> None:
         k = np.ascontiguousarray(k_rows, dtype=np.float32).reshape(-1, self.kv_dim)
         v = np.ascontiguousarray(v_rows, dtype=np.float32).reshape(-1, self.kv_dim)
-        self.ops._check(self.ops.lib.llm_kv_cache_write(self.handle, layer, start_pos, k.shape[0], k, v))
+        self.ops._check(self.fn("write")(self.handle, layer, start_pos, k.shape[0], k, v))
 
     def advance(self, T: int) -> None:
-        self.ops._check(self.ops.lib.llm_kv_cache_advance(self.handle, T))
+        self.ops._check(self.fn("advance")(self.handle, T))
 
     @property
     def length(self) -> int:
-        return self.ops.lib.llm_kv_cache_length(self.handle)
+        return self.fn("length")(self.handle)
 
     @property
     def bytes(self) -> int:
-        return self.ops.lib.llm_kv_cache_bytes(self.handle)
+        return self.fn("bytes")(self.handle)
 
     def read(self, layer: int, start_pos: int, n: int) -> tuple[np.ndarray, np.ndarray]:
         k = np.empty((n, self.kv_dim), dtype=np.float32)
         v = np.empty((n, self.kv_dim), dtype=np.float32)
-        self.ops._check(self.ops.lib.llm_kv_cache_read(self.handle, layer, start_pos, n, k, v))
+        self.ops._check(self.fn("read")(self.handle, layer, start_pos, n, k, v))
         return k, v
 
     def close(self) -> None:
         if self.handle:
-            self.ops.lib.llm_kv_cache_destroy(self.handle)
+            self.fn("destroy")(self.handle)
             self.handle = ctypes.c_void_p()
 
     def __enter__(self):

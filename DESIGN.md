@@ -667,3 +667,22 @@ Plan approved 2026-12-21:
   - **C++:** `cuda_rope_matches_cpu_bitwise` (positions 2000–2002, Llama 3 scaling, specials, head_dim 64 and 2) and `cuda_rope_rejects_bad_arguments`, under compute-sanitizer.
 - **Bridge:** `llm_cuda_rope_apply`, ABI version 5.
 - **Checked on the dev PC:** every test path ran with a stand-in GPU (the CPU op) and passed. A flipped bit stops the random test. The stand-in's numbers are not measurements. nvcc has not compiled the kernel yet.
+
+**14b. KV cache in GPU memory.**
+- **Design:** `llm::DeviceKVCache` (`src/runtime/device_kv_cache.{h,cpp}`) has the CPU cache's layout: k and v each `[n_layers][max_seq][n_kv_heads][head_dim]` in fp32, zeroed at construction. That is 128 MB for Llama 3.2 1B and 88 MB for TinyLlama at 2048 positions.
+  - `k(layer, pos)` and `v(layer, pos)` are device pointers. Attention will read one layer through `k(layer, 0)`.
+  - `write` copies rows already on the device (the K and V projection outputs) with a device-to-device `cudaMemcpy` on the default stream. That keeps the copy ordered with the kernels before and after it, with no extra synchronization.
+  - `read` copies to the host and exists for tests.
+- **One set of rules for both caches.** The dimensions, fill length and every argument check moved into `llm::KVLayout`, which `KVCache` and `DeviceKVCache` both hold. The two caches therefore accept and reject exactly the same calls with the same messages.
+  - The CPU cache's behaviour and messages are unchanged; its tests pass as before.
+  - The CPU bridge's read check moved into `KVLayout::check_read`, with the same message.
+- **Bridge:** `llm_cuda_kv_cache_*`, the same functions as `llm_kv_cache_*`. `write` checks the host pointers first, so a bad call copies nothing. It then uploads the rows and goes through the engine's device-to-device `write`. ABI version 6.
+- **Rule (approved, set before measuring):** every read is bit-identical to the CPU cache after the same calls, and every call the CPU cache rejects is rejected with the same code and message. A cache only copies, so any difference is a bug.
+- **Tests** (`tests/python/test_cuda_kv_cache.py`):
+  - **Size:** both models' sizes equal the CPU cache's.
+  - **The same writes on both caches:** prefill, decode steps, an empty write and a NaN. Every layer reads back bit-identical, including a read from the middle, and a never-written position reads zeros.
+  - **Bad calls:** 8 of them, plus bad dimensions, give identical codes and messages, and nothing changes.
+  - **Layers are independent.**
+  - **Real data:** HF's post-RoPE K and V, prefill T − 3 then 3 single steps in every layer, read back bit-identical to HF's own cache.
+  - **C++:** `cuda_kv_cache_matches_cpu_cache`, under compute-sanitizer.
+- **Checked on the dev PC:** every Python test path ran with a stand-in (the CPU cache behind the GPU names) and passed. The C++ code compiles against the stub `cuda_runtime.h`.
