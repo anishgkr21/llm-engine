@@ -311,6 +311,8 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 15), two runs | 14 run, 0 failed; 0 errors, 0 bytes leaked | D23 | 2026-12-21, `498fedf` |
 | `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 16) | 201 passed, 0 failed, 71 deselected, in 581.44 s | D24 | 2026-12-21, `1b711f1` |
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 16) | 16 run, 0 failed; 0 errors, 0 bytes leaked | D24 | 2026-12-21, `1b711f1` |
+| `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 17) | 223 passed, 0 failed, 71 deselected, in 577.68 s | D25 | 2026-12-21, `5a37dfb` |
+| `run_cuda_tests` under `compute-sanitizer` memcheck (section 17) | 21 run, 0 failed; 0 errors, 0 bytes leaked | D25 | 2026-12-21, `5a37dfb` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -657,13 +659,67 @@ TinyLlama 1.1B (101 tokens, 22 layers):
 - **err/ref vs the CPU op** is at most 6.3e-07 (Llama `layer01.down` again). **err/ref vs HF** is at most 1.27e-06, for the same matmul.
 - **The other reports** are byte-identical to `498fedf`'s (section 15): RMSNorm, SiLU-multiply, the embedding, the CPU-vs-HF checks. The exceptions are `environment.txt` (time, commit, free RAM and disk) and `gpu_weights_*` (the upload's load-time rate, e.g. Llama 1.139 s vs 1.086 s).
 
+## 17. CUDA: Kaggle T4 session at `5a37dfb` (14 RoPE, KV cache, exp)
+
+One run of `run.sh fast` with `LLM_CUDA=1` at **`5a37dfb`** on 2026-12-21, 17:54:39 UTC (`run_20261221T175439Z_fast.log`; it created the venv). Everything is in `kaggle_runs/2026-12-21_5a37dfb/` (git-ignored). *Machine:* as in section 13. This is the first nvcc build of the RoPE kernel, the GPU KV cache and `exp_rn` (D25).
+
+| Result | Value |
+|---|---|
+| Build | fresh configure; 39/39 targets, no warnings |
+| CTest | `unit_tests`, `cuda_tests` passed; the launch check passed on both T4s |
+| `run_cuda_tests` under memcheck | 21 tests, 0 failed; 0 errors; 0 bytes leaked |
+| pytest, `-m "not slow or cuda"` | **223 passed**, 0 failed, 71 deselected, in 577.68 s |
+| `wrapt` messages | 1, while the venv was created |
+
+**exp_rn (D25 14c).**
+- *Rule 1, bitwise against the fp32 model* (`cuda_exp_vs_model.txt`): `bits_off_model` is 0 on all 20 special values, 4,000,000 random floats in [−104, 0], 1,000,000 inputs with subnormal results, 1,000,000 in (0, 88.8] and 1,000,000 random bit patterns.
+- *Rule 2, exhaustive, against double exp* (`cuda_exp_exhaustive.txt`), bound E = 1.4873 ULP, derived before measuring:
+
+| Range | Floats | Max ULP | Bound | Worst x | Not correctly rounded |
+|---|---|---|---|---|---|
+| [−104, 0] | 1,120,927,745 | **0.9371** | 1.4873 | −5.8911237716674805 | 5,067,623 (0.4521%) |
+| [0, 88.72283] | 1,118,925,336 | **0.9386** | 1.4873 | 26.688920974731445 | 5,171,866 (0.4622%) |
+
+- The measured worst case is 63% of the derived bound.
+- 99.55% of results are correctly rounded; the rest are off by less than 1 ULP.
+- The sweep test took 1.24 s for both ranges.
+
+**RoPE (D25 14a):** bit-identical to the CPU op on every element.
+- Random cases (`cuda_rope_random_vs_cpu.txt`): `bits_off_cpu` 0 in all 10 cases, 316,460 elements in total.
+- Real activations (`cuda_rope_real_*`): every layer's q and k, 32 for Llama and 44 for TinyLlama.
+  - With our cos/sin, `bits_off_cpu` is 0.
+  - With HF's cos/sin, `bits_off_hf` is 0 against HF's `q_rope`/`k_rope`.
+  - err/ref against HF with our cos/sin: at most 1.137e-07 (Llama) and 1.679e-07 (TinyLlama).
+
+**KV cache in GPU memory (D25 14b):** all 7 Python tests and the C++ test passed. Every read is bit-identical to the CPU cache, including HF's post-RoPE K and V for both models (prefill T − 3, then 3 single steps), which read back bit-identical to HF's own cache. Every bad call gave the CPU cache's code and message.
+
+**Matmul, where k_eff peaks** (new columns: `k_eff_at(t,o)` and `top3%`, the share of that element's Σ|x·w| held by its 3 largest terms). All other matmul columns are identical to section 16. Llama's down_proj:
+
+| Layer | k_eff | Peak at (row, col) | top3% |
+|---|---|---|---|
+| `layer00.down` | 9.97 | 0, 2037 | 94.1 |
+| **`layer01.down`** | **25.78** | **0, 904** | **91.2** |
+| `layer15.down` | 10.98 | 0, 417 | 72.1 |
+| `layer14.down` | 4.40 | 0, 2029 | 46.6 |
+| the other 12 layers | 0.68–1.88 | various rows | 3.8–16.7 |
+
+- **The massive-activation explanation is confirmed.**
+  - `layer01.down` peaks in row 0, the BOS position, where 3 of the 8192 terms hold 91.2% of Σ|x·w|.
+  - The three other down_proj layers with k_eff above 4 also peak in row 0 with a top3% of 47–94%.
+  - Where no few terms dominate (top3% ≤ 17%), k_eff stays at 1.9 or below.
+  - On random data top3% is 0.4–1.7% at in ≥ 2048.
+  - When a few terms carry the sum, their rounding errors don't average out, so k_eff moves towards the worst case. This is the same mechanism as RMSNorm's BOS row (section 15).
+- TinyLlama's highest k_eff values (`layer00.k` 8.38 and `layer00.q` 6.80) peak in rows 1 and 3 with a top3% of 64–68%.
+
+**Other reports:** byte-identical to section 16's, except `environment.txt` and `gpu_weights_*` (load-time upload rate: Llama 1.073 s).
+
 ## Not yet measured
 
 - **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
 - **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
 - **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
-- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). So does the naive matmul (D24, section 16). No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
+- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). So does the naive matmul (D24, section 16). RoPE and the GPU KV cache are bit-identical to the CPU ops, and `exp_rn` equals its model with a worst error of 0.94 ULP over every float in [−104, 88.72] (D25, section 17). No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.

@@ -627,7 +627,7 @@ Approved 2026-12-21, before anything was measured: warp per output with the shuf
     - On random data k_eff is at most 1.04, far below √n (8.31 at in = 2048).
     - On real data the per-projection medians are 0.96 to 3.85. gate, up and TinyLlama's q are the highest (3.3 to 3.9); v and o_proj are the lowest (0.96 to 1.21).
     - One matmul exceeds √n: Llama `layer01.down` at 25.78, against √n = 16.16 and n = 261, so 0.098 of the bound.
-    - Likely cause (unconfirmed): the same as RMSNorm's BOS row (D23). A few huge inputs dominate Σ|x·w|, so the roundings don't average. Layer-1 down_proj is where Llama's massive activations arise. The report doesn't give the worst element's row or terms, so this is not checked. Batch 14 adds both to the reports (`k_eff_at(t,o)`, `top3%`), so the next T4 run can confirm or refute it.
+    - Likely cause (unconfirmed): the same as RMSNorm's BOS row (D23). A few huge inputs dominate Σ|x·w|, so the roundings don't average. Layer-1 down_proj is where Llama's massive activations arise. The report doesn't give the worst element's row or terms, so this is not checked. Batch 14 adds both to the reports (`k_eff_at(t,o)`, `top3%`), so the next T4 run can confirm or refute it. **Confirmed at `5a37dfb`** (RESULTS section 17): `layer01.down` peaks at row 0 (BOS), column 904, where 3 of the 8192 terms hold 91.2% of Σ|x·w|. The other down_proj layers above k_eff 4 also peak in row 0 (top3% 47–94%), while those with top3% ≤ 17% stay at k_eff ≤ 1.9.
     - This is the case the D23 lesson warned about: a gate set at a "typical" √n-based margin would have failed here, on correct code.
   - **err/ref (reported, not gated).**
     - Against the CPU op it is at most 6.3e-07 on real data. Against HF it is at most 1.27e-06, both on Llama `layer01.down`.
@@ -737,3 +737,13 @@ Plan approved 2026-12-21:
   - The C++ host copy, built with MinGW g++, equals the Python model bit for bit on 1.2 million values.
   - Every CUDA test path passed with a stand-in GPU (the model, with a random sample standing in for the sweep). A flipped bit stops rule 1.
   - The stand-in's numbers are not measurements.
+
+**Status: T4 run at `5a37dfb` (2026-12-21), batch 14 passed.** This was the first nvcc build of all three pieces. Clean build. `run_cuda_tests` under memcheck ran 21 tests, 0 failed, with 0 errors and 0 bytes leaked. pytest gave **223 passed**, 0 failed (RESULTS section 17).
+- **RoPE:** bit-identical to the CPU op in all 10 random cases and in every real q and k (32 Llama, 44 TinyLlama). With HF's cos/sin it is bit-identical to HF. err/ref against HF with our cos/sin is at most 1.68e-07.
+- **KV cache:** every read is bit-identical to the CPU cache and to HF's cache, and every rejection matches.
+- **exp_rn:**
+  - **Rule 1:** `bits_off_model` is 0 on all 8,000,020 values tried.
+  - **Rule 2, exhaustive:** max **0.9371 ULP** over the 1,120,927,745 floats in [−104, 0] (worst at x = −5.89112), and 0.9386 over [0, 88.72283]. The derived bound was 1.4873, so the measured worst case is 63% of it.
+  - **Where the analysis was loose:** the bound adds every source at its own worst r. On real data they don't all peak together, and the Horner term assumes every rounding is a full ½ ULP in the same direction.
+  - 0.45% of results are not correctly rounded, which is about what a < 1 ULP function gives.
+- **Matmul:** the massive-activation explanation of Llama `layer01.down`'s k_eff is confirmed (see D24).
