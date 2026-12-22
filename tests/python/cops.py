@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 10  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 11  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -80,6 +80,14 @@ class CudaOps:
         lib.llm_cuda_kv_cache_length.argtypes = [_h]
         lib.llm_cuda_kv_cache_bytes.argtypes, lib.llm_cuda_kv_cache_bytes.restype = [_h], ctypes.c_int64
         lib.llm_cuda_kv_cache_read.argtypes = [_h, _c_int, _c_int, _c_int, _F32, _F32]
+        _p = ctypes.c_void_p
+        lib.llm_cuda_model_load.argtypes = [ctypes.c_char_p, _c_int, ctypes.POINTER(_h)]
+        lib.llm_cuda_model_destroy.argtypes, lib.llm_cuda_model_destroy.restype = [_h], None
+        lib.llm_cuda_model_forward.argtypes = [_h, _I32, _c_int, _c_int, _c_int, _p, TRACE_FN, _p]
+        lib.llm_cuda_model_run_layer.argtypes = [_h, _c_int, _F32, _c_int, _c_int, TRACE_FN, _p]
+        lib.llm_cuda_model_run_head.argtypes = [_h, _F32, _c_int, _F32, TRACE_FN, _p]
+        lib.llm_cuda_model_reset.argtypes = [_h]
+        lib.llm_cuda_model_cache_length.argtypes = [_h]
         if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
             raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
         self.lib = lib
@@ -184,6 +192,10 @@ class CudaOps:
     def kv_cache(self, n_layers: int, max_seq: int, n_kv_heads: int, head_dim: int) -> "KVCache":
         """The GPU cache, with the same Python interface as Ops.kv_cache."""
         return KVCache(self, n_layers, max_seq, n_kv_heads, head_dim, prefix="llm_cuda_kv_cache_")
+
+    def model(self, path, max_seq: int = 2048) -> "Model":
+        """llm::GpuModel over a model.bin (D26), with the same Python interface as Model."""
+        return Model(self, path, max_seq, prefix="llm_cuda_model_")
 
 
 def cuda_exe(name: str) -> Path:
@@ -470,16 +482,18 @@ class KVCache:
 
 class Model:
     """llm::CpuModel over a model.bin (the whole file is read into RAM: ~5 GB for the
-    1B models). Use as a context manager so the memory is released promptly.
+    1B models), or with prefix "llm_cuda_model_" (CudaOps.model) llm::GpuModel, whose
+    weights live on the GPU. Use as a context manager so the memory is released promptly.
 
     Traced calls return (result, trace) where trace maps checkpoint name -> a copy of
     the [rows, cols] array the C++ side reported."""
 
-    def __init__(self, ops: Ops, path, max_seq: int = 2048):
+    def __init__(self, ops, path, max_seq: int = 2048, prefix: str = "llm_model_"):
         import llmbin  # tools/, on sys.path in the tests
         self.ops, self.config = ops, llmbin.read(path).config
+        self.fn = lambda name: getattr(ops.lib, prefix + name)
         self.handle = ctypes.c_void_p()
-        ops._check(ops.lib.llm_model_load(os.fsencode(path), max_seq, ctypes.byref(self.handle)))
+        ops._check(self.fn("load")(os.fsencode(path), max_seq, ctypes.byref(self.handle)))
 
     @staticmethod
     def _tracer(enabled: bool):
@@ -497,7 +511,7 @@ class Model:
         rows = len(toks) if all_positions else 1
         out = np.empty((rows, self.config.vocab_size), dtype=np.float32) if logits else None
         tr, fn = self._tracer(trace)
-        self.ops._check(self.ops.lib.llm_model_forward(
+        self.ops._check(self.fn("forward")(
             self.handle, toks, len(toks), start_pos, int(all_positions),
             out.ctypes.data if out is not None else None, fn, None))
         return (out, tr) if trace else out
@@ -505,7 +519,7 @@ class Model:
     def run_layer(self, layer: int, x: np.ndarray, start_pos: int = 0, trace: bool = False):
         x = np.array(x, dtype=np.float32, order="C", copy=True)
         tr, fn = self._tracer(trace)
-        self.ops._check(self.ops.lib.llm_model_run_layer(self.handle, layer, x, x.shape[0], start_pos,
+        self.ops._check(self.fn("run_layer")(self.handle, layer, x, x.shape[0], start_pos,
                                                          fn, None))
         return (x, tr) if trace else x
 
@@ -513,11 +527,11 @@ class Model:
         x = np.ascontiguousarray(x, dtype=np.float32)
         out = np.empty((x.shape[0], self.config.vocab_size), dtype=np.float32)
         tr, fn = self._tracer(trace)
-        self.ops._check(self.ops.lib.llm_model_run_head(self.handle, x, x.shape[0], out, fn, None))
+        self.ops._check(self.fn("run_head")(self.handle, x, x.shape[0], out, fn, None))
         return (out, tr) if trace else out
 
     def reset(self) -> None:
-        self.ops._check(self.ops.lib.llm_model_reset(self.handle))
+        self.ops._check(self.fn("reset")(self.handle))
 
     def generate_greedy(self, prompt, max_new: int, stop_ids=()) -> tuple[list[int], list[float], bool]:
         """(generated ids, top-2 logit gap per step, stopped at a stop id)."""
@@ -526,7 +540,7 @@ class Model:
         toks = np.zeros(max(max_new, 1), dtype=np.int32)
         gaps = np.zeros(max(max_new, 1), dtype=np.float32)
         n, stopped = _c_int(), _c_int()
-        self.ops._check(self.ops.lib.llm_model_generate_greedy(
+        self.ops._check(self.fn("generate_greedy")(
             self.handle, prompt, len(prompt), max_new, stop, len(stop_ids), toks, gaps,
             ctypes.byref(n), ctypes.byref(stopped)))
         return toks[:n.value].tolist(), gaps[:n.value].tolist(), bool(stopped.value)
@@ -539,7 +553,7 @@ class Model:
         size = max(max_new, 1)
         toks, probs, kept = np.zeros(size, np.int32), np.zeros(size, np.float64), np.zeros(size, np.int32)
         n, stopped = _c_int(), _c_int()
-        self.ops._check(self.ops.lib.llm_model_generate_sample(
+        self.ops._check(self.fn("generate_sample")(
             self.handle, prompt, len(prompt), max_new, stop, len(stop_ids), temperature, top_k, top_p,
             seed, stream, toks, probs, kept, ctypes.byref(n), ctypes.byref(stopped)))
         k = n.value
@@ -547,11 +561,11 @@ class Model:
 
     @property
     def cache_length(self) -> int:
-        return self.ops.lib.llm_model_cache_length(self.handle)
+        return self.fn("cache_length")(self.handle)
 
     def close(self) -> None:
         if self.handle:
-            self.ops.lib.llm_model_destroy(self.handle)
+            self.fn("destroy")(self.handle)
             self.handle = ctypes.c_void_p()
 
     def __enter__(self):

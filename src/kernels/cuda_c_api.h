@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 10
+#define LLM_CUDA_ABI_VERSION 11
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -87,6 +87,23 @@ LLM_CUDA_API int llm_cuda_kv_cache_read(const llm_cuda_kv_cache* cache, int laye
  * cache's own device memory. Needs start_pos + T <= the cache's length. */
 LLM_CUDA_API int llm_cuda_kv_cache_attention(const llm_cuda_kv_cache* cache, int layer, const float* q, int T,
                                              int start_pos, int n_heads, float* out);
+
+/* The GPU forward pass (llm::GpuModel, D26 16c), with llm_model's functions and messages
+ * (c_api.h). tokens, x and logits are HOST arrays. load reads the model.bin into host
+ * memory, uploads it, and frees the host copy. The trace callback has c_api.h's
+ * llm_trace_fn signature and is called with host copies of each named value. (ABI 11.) */
+typedef void (*llm_cuda_trace_fn)(void* user, const char* name, const float* data, int rows, int cols);
+typedef struct llm_cuda_model llm_cuda_model;
+LLM_CUDA_API int llm_cuda_model_load(const char* path, int max_seq, llm_cuda_model** out);
+LLM_CUDA_API void llm_cuda_model_destroy(llm_cuda_model* model);
+LLM_CUDA_API int llm_cuda_model_forward(llm_cuda_model* model, const int32_t* tokens, int T, int start_pos,
+                                        int all_positions, float* logits, llm_cuda_trace_fn trace, void* user);
+LLM_CUDA_API int llm_cuda_model_run_layer(llm_cuda_model* model, int layer, float* x, int T, int start_pos,
+                                          llm_cuda_trace_fn trace, void* user);
+LLM_CUDA_API int llm_cuda_model_run_head(llm_cuda_model* model, const float* x, int T, float* logits,
+                                         llm_cuda_trace_fn trace, void* user);
+LLM_CUDA_API int llm_cuda_model_reset(llm_cuda_model* model);
+LLM_CUDA_API int llm_cuda_model_cache_length(const llm_cuda_model* model); /* -1 for NULL */
 
 #ifdef __cplusplus
 }

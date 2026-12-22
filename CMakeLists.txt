@@ -125,6 +125,7 @@ if(LLM_CUDA)
     src/model/gpu_weights.cpp      # weight upload (D22)
     src/kernels/cuda_ops.cu        # CUDA ops: embedding lookup (D22)
     src/runtime/device_kv_cache.cpp  # KV cache in GPU memory (D25)
+    src/model/gpu_model.cpp        # the GPU forward pass (D26)
   )
   target_include_directories(llm_cuda PUBLIC src)
   target_link_libraries(llm_cuda PUBLIC llm_core CUDA::cudart)
@@ -148,6 +149,11 @@ if(LLM_CUDA)
   # Test helper driven by tests/python/test_gpu_weights.py (D22).
   add_executable(gpu_weights_check tests/gpu_weights_check.cpp)
   target_link_libraries(gpu_weights_check PRIVATE llm_cuda)
+
+  # Test helper driven by tests/python/test_gpu_forward.py (D26): decode = prefill on a
+  # model.bin, run under compute-sanitizer there.
+  add_executable(gpu_forward_check tests/gpu_forward_check.cpp)
+  target_link_libraries(gpu_forward_check PRIVATE llm_cuda)
 
   add_executable(run_cuda_tests tests/test_main.cpp tests/test_cuda.cpp)
   target_include_directories(run_cuda_tests PRIVATE tests)

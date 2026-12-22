@@ -13,6 +13,8 @@
 #include "runtime/cuda_check.h"
 #include "runtime/device_buffer.h"
 #include "runtime/device_kv_cache.h"
+#include "model/gpu_model.h"
+#include "model/weights.h"
 
 namespace {
 
@@ -53,6 +55,24 @@ llm::DeviceBuffer to_device(const void* host, std::size_t bytes) {
 struct llm_cuda_kv_cache {
   llm::DeviceKVCache cache;
 };
+
+struct llm_cuda_model {
+  llm::GpuModel model;
+};
+
+namespace {
+
+llm::GpuModel& gpu_model_of(llm_cuda_model* m) {
+  if (!m) throw std::invalid_argument("model: null handle");
+  return m->model;
+}
+
+llm::TraceFn make_trace(llm_cuda_trace_fn fn, void* user) {
+  if (!fn) return nullptr;
+  return [fn, user](const char* name, const float* data, int rows, int cols) { fn(user, name, data, rows, cols); };
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -289,5 +309,39 @@ int llm_cuda_kv_cache_read(const llm_cuda_kv_cache* cache, int layer, int start_
     cache->cache.read(layer, start_pos, n, k_out, v_out);
   });
 }
+
+int llm_cuda_model_load(const char* path, int max_seq, llm_cuda_model** out) {
+  return guarded([&] {
+    if (!out || !path) throw std::invalid_argument("model: null pointer");
+    *out = nullptr;
+    const llm::WeightFile file = llm::WeightFile::load(path);  // freed after the upload
+    *out = new llm_cuda_model{llm::GpuModel(file, max_seq)};
+  });
+}
+
+void llm_cuda_model_destroy(llm_cuda_model* model) { delete model; }
+
+int llm_cuda_model_forward(llm_cuda_model* model, const int32_t* tokens, int T, int start_pos, int all_positions,
+                           float* logits, llm_cuda_trace_fn trace, void* user) {
+  return guarded([&] {
+    gpu_model_of(model).forward(tokens, T, start_pos, logits, all_positions != 0, make_trace(trace, user));
+  });
+}
+
+int llm_cuda_model_run_layer(llm_cuda_model* model, int layer, float* x, int T, int start_pos,
+                             llm_cuda_trace_fn trace, void* user) {
+  return guarded([&] { gpu_model_of(model).run_layer(layer, x, T, start_pos, make_trace(trace, user)); });
+}
+
+int llm_cuda_model_run_head(llm_cuda_model* model, const float* x, int T, float* logits, llm_cuda_trace_fn trace,
+                            void* user) {
+  return guarded([&] { gpu_model_of(model).run_head(x, T, logits, make_trace(trace, user)); });
+}
+
+int llm_cuda_model_reset(llm_cuda_model* model) {
+  return guarded([&] { gpu_model_of(model).reset(); });
+}
+
+int llm_cuda_model_cache_length(const llm_cuda_model* model) { return model ? model->model.cache().length() : -1; }
 
 }  // extern "C"
