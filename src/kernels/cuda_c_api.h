@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 11
+#define LLM_CUDA_ABI_VERSION 12
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -104,6 +104,12 @@ LLM_CUDA_API int llm_cuda_model_run_head(llm_cuda_model* model, const float* x, 
                                          llm_cuda_trace_fn trace, void* user);
 LLM_CUDA_API int llm_cuda_model_reset(llm_cuda_model* model);
 LLM_CUDA_API int llm_cuda_model_cache_length(const llm_cuda_model* model); /* -1 for NULL */
+/* Greedy generation on the GPU model (llm::generate_greedy, the same loop as the CPU's;
+ * argmax on the host, D26 16d), with llm_model_generate_greedy's arguments and rules.
+ * (ABI 12.) */
+LLM_CUDA_API int llm_cuda_model_generate_greedy(llm_cuda_model* model, const int32_t* prompt, int n_prompt,
+                                                int max_new, const int32_t* stop_ids, int n_stop,
+                                                int32_t* out_tokens, float* out_gaps, int* n_out, int* stopped);
 
 #ifdef __cplusplus
 }

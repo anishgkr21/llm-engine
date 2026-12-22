@@ -138,6 +138,10 @@ if(LLM_CUDA)
     LLM_NVCC_VERSION="${CMAKE_CUDA_COMPILER_VERSION}")
 
   # Device report: properties, peak bandwidth from the specs, and the launch check.
+  # llm_generate --gpu (D26 16d).
+  target_link_libraries(llm_generate PRIVATE llm_cuda)
+  target_compile_definitions(llm_generate PRIVATE LLM_HAVE_CUDA)
+
   add_executable(llm_device_info src/cli/device_info.cpp)
   target_link_libraries(llm_device_info PRIVATE llm_cuda)
 

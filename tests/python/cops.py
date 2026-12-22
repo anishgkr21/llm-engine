@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 11  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 12  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -88,6 +88,8 @@ class CudaOps:
         lib.llm_cuda_model_run_head.argtypes = [_h, _F32, _c_int, _F32, TRACE_FN, _p]
         lib.llm_cuda_model_reset.argtypes = [_h]
         lib.llm_cuda_model_cache_length.argtypes = [_h]
+        lib.llm_cuda_model_generate_greedy.argtypes = [_h, _I32, _c_int, _c_int, _I32, _c_int, _I32, _F32,
+                                                       ctypes.POINTER(_c_int), ctypes.POINTER(_c_int)]
         if lib.llm_cuda_abi_version() != CUDA_ABI_VERSION:
             raise OpError(f"{path}: ABI version {lib.llm_cuda_abi_version()}, expected {CUDA_ABI_VERSION}")
         self.lib = lib

@@ -16,7 +16,8 @@
 #   LLM_WORK   scratch space for the venv, HF cache and pytest temp (default /tmp/llm-work).
 #   LLM_OUT    where the log and reports are copied (default /kaggle/working/llm-engine-out,
 #              which Kaggle keeps as notebook output; ./llm-engine-out elsewhere).
-#   LLM_CUDA   1 to build and test the CUDA code (DESIGN.md D21; needs nvcc 12+ and a GPU),
+#   LLM_CUDA   1 to build and test the CUDA code (DESIGN.md D21; needs nvcc 12+ and a GPU)
+#              and, after pytest, run llm_generate --gpu once on Llama 3.2 1B (D26);
 #              0 or unset for the CPU-only build. nvcc is taken from CUDACXX if set, else
 #              PATH, else /usr/local/cuda/bin/nvcc; with LLM_CUDA=1 not finding it is an error.
 #              compute-sanitizer is looked for on PATH, then next to nvcc; if found, the
@@ -177,10 +178,23 @@ set +e
 STATUS=$?
 set -e
 
+# One greedy generation on the GPU, so the text is in the log (D26). Run even if pytest
+# failed; it decides the exit status only when pytest passed.
+DEMO=0
+if [ "$LLM_CUDA" = 1 ]; then
+  step "llm_generate --gpu on Llama 3.2 1B (D26)"
+  set +e
+  "$PY" "$REPO/tools/kaggle/gpu_generate_demo.py" --build "$REPO/build" --work "$WORK"
+  DEMO=$?
+  set -e
+  echo "llm_generate --gpu exit status: $DEMO"
+fi
+
 step "Collect reports into $LLM_OUT"
 rm -rf "$LLM_OUT/reports"
 cp -r "$REPO/build/reports" "$LLM_OUT/reports"
 df -h "$WORK" | tail -1
 echo "pytest exit status: $STATUS"
 echo "log: $LOG"
+[ "$STATUS" = 0 ] && STATUS=$DEMO
 exit "$STATUS"

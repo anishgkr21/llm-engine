@@ -19,15 +19,15 @@
 #include <vector>
 
 #include "model/config.h"
-#include "model/cpu_model.h"  // TraceFn
 #include "model/gpu_weights.h"
+#include "model/language_model.h"
 #include "model/weights.h"
 #include "runtime/device_buffer.h"
 #include "runtime/device_kv_cache.h"
 
 namespace llm {
 
-class GpuModel {
+class GpuModel : public LanguageModel {
  public:
   static constexpr int kMaxSeq = 2048;       // the attention kernel's shared-memory limit (D25 15)
   static constexpr int kMaxLogitRows = 256;  // all-positions logits buffer (D26)
@@ -35,15 +35,15 @@ class GpuModel {
   // Uploads file's weights to the current device. 1 <= max_seq <= kMaxSeq.
   GpuModel(const WeightFile& file, int max_seq);
 
-  const ModelConfig& config() const { return config_; }
+  const ModelConfig& config() const override { return config_; }
   const DeviceKVCache& cache() const { return cache_; }
-  int max_seq() const { return cache_.max_seq(); }
-  void reset() { cache_.clear(); }  // start a new sequence
+  int max_seq() const override { return cache_.max_seq(); }
+  void reset() override { cache_.clear(); }  // start a new sequence
 
   // As CpuModel::forward. tokens and logits are host arrays. With all_positions and
   // logits, T must be at most kMaxLogitRows.
   void forward(const int32_t* tokens, int T, int start_pos, float* logits, bool all_positions,
-               const TraceFn& trace = nullptr);
+               const TraceFn& trace = nullptr) override;
 
   // ---- Pieces of forward(), for the isolated-mode tests (D13). Host arrays in and out.
 

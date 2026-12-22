@@ -17,31 +17,27 @@
 #include <vector>
 
 #include "model/config.h"
+#include "model/language_model.h"  // LanguageModel, TraceFn
 #include "model/weights.h"
 #include "runtime/kv_cache.h"
 
 namespace llm {
 
-// Called with each intermediate value, named as in tests/python/hf_reference.py
-// ("embed", "layer03.q_rope", "logits", ...). data is [rows, cols] row-major and only
-// valid during the call. Tracing never changes the computation.
-using TraceFn = std::function<void(const char* name, const float* data, int rows, int cols)>;
-
-class CpuModel {
+class CpuModel : public LanguageModel {
  public:
   CpuModel(const ModelWeights& weights, int max_seq);
 
-  const ModelConfig& config() const { return w_.config; }
+  const ModelConfig& config() const override { return w_.config; }
   const KVCache& cache() const { return cache_; }
-  int max_seq() const { return cache_.max_seq(); }
-  void reset() { cache_.clear(); }  // start a new sequence
+  int max_seq() const override { return cache_.max_seq(); }
+  void reset() override { cache_.clear(); }  // start a new sequence
 
   // Runs tokens[0..T) at positions start_pos .. start_pos+T-1. Requires start_pos ==
   // cache().length() and start_pos + T <= max_seq(); T >= 1. logits: [T, vocab] if
   // all_positions, else [1, vocab] for the last token only. logits may be null (only
   // the cache is filled, e.g. a prompt prefix).
   void forward(const int32_t* tokens, int T, int start_pos, float* logits, bool all_positions,
-               const TraceFn& trace = nullptr);
+               const TraceFn& trace = nullptr) override;
 
   // ---- Pieces of forward(), public for the isolated-mode tests (DESIGN.md D13).
 

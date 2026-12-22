@@ -1,4 +1,6 @@
-// Autoregressive generation on the CPU model (DESIGN.md D15, D17, D18).
+// Autoregressive generation (DESIGN.md D15, D17, D18) on any LanguageModel: the CPU
+// model or the GPU model (D26 16d). The logits come back to the host either way, and the
+// host sampler picks each token.
 //
 // Prefill the prompt in one forward call, then repeatedly: pick the next token from
 // the last logits, report it, and feed it back as a one-token forward call. The
@@ -9,7 +11,7 @@
 #include <functional>
 #include <vector>
 
-#include "model/cpu_model.h"
+#include "model/language_model.h"
 #include "runtime/sampler.h"
 
 namespace llm {
@@ -38,13 +40,13 @@ struct GenerateResult {
 // Greedy decoding. Starts a new sequence (resets the model's cache). Requires
 // n_prompt >= 1 and n_prompt + max_new_tokens - 1 <= model.max_seq().
 // on_token, if set, is called with each token as soon as it is chosen.
-GenerateResult generate_greedy(CpuModel& model, const int32_t* prompt, int n_prompt,
+GenerateResult generate_greedy(LanguageModel& model, const int32_t* prompt, int n_prompt,
                                const GenerateOptions& options,
                                const std::function<void(int32_t)>& on_token = nullptr);
 
 // Sampled decoding with llm::sample_token. Same contract as generate_greedy; with
 // temperature 0 it returns exactly what generate_greedy does.
-GenerateResult generate_sample(CpuModel& model, const int32_t* prompt, int n_prompt,
+GenerateResult generate_sample(LanguageModel& model, const int32_t* prompt, int n_prompt,
                                const GenerateOptions& options, const SampleOptions& sampling,
                                const std::function<void(int32_t)>& on_token = nullptr);
 

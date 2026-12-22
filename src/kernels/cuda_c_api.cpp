@@ -2,6 +2,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include "runtime/device_kv_cache.h"
 #include "model/gpu_model.h"
 #include "model/weights.h"
+#include "runtime/generate.h"
 
 namespace {
 
@@ -343,5 +345,25 @@ int llm_cuda_model_reset(llm_cuda_model* model) {
 }
 
 int llm_cuda_model_cache_length(const llm_cuda_model* model) { return model ? model->model.cache().length() : -1; }
+
+int llm_cuda_model_generate_greedy(llm_cuda_model* model, const int32_t* prompt, int n_prompt, int max_new,
+                                   const int32_t* stop_ids, int n_stop, int32_t* out_tokens, float* out_gaps,
+                                   int* n_out, int* stopped) {
+  return guarded([&] {
+    // llm_model_generate_greedy's checks and messages (c_api.cpp).
+    if (n_stop < 0 || (n_stop > 0 && !stop_ids)) throw std::invalid_argument("generate: bad stop_ids");
+    if (!n_out || !stopped || (max_new > 0 && (!out_tokens || !out_gaps))) {
+      throw std::invalid_argument("generate: null output pointer");
+    }
+    llm::GenerateOptions opt;
+    opt.max_new_tokens = max_new;
+    opt.stop_ids.assign(stop_ids, stop_ids + n_stop);
+    const llm::GenerateResult r = llm::generate_greedy(gpu_model_of(model), prompt, n_prompt, opt);
+    std::copy(r.tokens.begin(), r.tokens.end(), out_tokens);
+    std::copy(r.top2_gaps.begin(), r.top2_gaps.end(), out_gaps);
+    *n_out = static_cast<int>(r.tokens.size());
+    *stopped = r.stopped ? 1 : 0;
+  });
+}
 
 }  // extern "C"

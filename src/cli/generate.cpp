@@ -3,8 +3,11 @@
 //   llm_generate --model weights/llama-3.2-1b-f32.bin
 //                --tokenizer weights/llama-3.2-1b.tokenizer.bin
 //                --tokens 128000,791,6864,315,9822,374 [--max-new 32] [--max-seq 2048]
-//                [--temperature 0.6 --top-k 50 --top-p 0.9 --seed 1]
+//                [--temperature 0.6 --top-k 50 --top-p 0.9 --seed 1] [--gpu]
 //   (one command line; no trailing backslashes here, they would continue this comment)
+//
+// --gpu runs the forward pass on the GPU (llm::GpuModel, D26; needs a build with
+// -DLLM_CUDA=ON, and --max-seq at most 2048). The sampler runs on the host either way.
 //
 // Greedy by default (--temperature 0). With --temperature > 0 it samples: temperature,
 // then top-k (0 = off), then top-p (1 = off), as HF does. Llama 3.2's own defaults are
@@ -19,21 +22,26 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "model/cpu_model.h"
+#include "model/language_model.h"
 #include "model/tokenizer.h"
 #include "model/weights.h"
 #include "runtime/generate.h"
+#ifdef LLM_HAVE_CUDA
+#include "model/gpu_model.h"
+#endif
 
 namespace {
 
 [[noreturn]] void usage(const char* msg) {
   std::fprintf(stderr,
                "error: %s\nusage: llm_generate --model M.bin --tokenizer T.bin --tokens ID,ID,... "
-               "[--max-new N] [--max-seq N] [--temperature T] [--top-k K] [--top-p P] [--seed S]\n",
+               "[--max-new N] [--max-seq N] [--temperature T] [--top-k K] [--top-p P] [--seed S] [--gpu]\n",
                msg);
   std::exit(2);
 }
@@ -101,8 +109,13 @@ int main(int argc, char** argv) {
   int max_new = 32, max_seq = 2048;
   llm::SampleOptions sampling;
   sampling.params.temperature = 0.0f;  // greedy unless asked
+  bool gpu = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
+    if (a == "--gpu") {  // the only option without a value
+      gpu = true;
+      continue;
+    }
     if (i + 1 >= argc) usage(("missing value for " + a).c_str());
     const std::string v = argv[++i];
     if (a == "--model") model_path = v;
@@ -127,7 +140,18 @@ int main(int argc, char** argv) {
       throw std::runtime_error("model has " + std::to_string(file.config().vocab_size) +
                                " tokens but the tokenizer has " + std::to_string(tok.n_tokens()));
     }
-    llm::CpuModel model(file.weights(), max_seq);
+    std::unique_ptr<llm::LanguageModel> model;
+    if (gpu) {
+#ifdef LLM_HAVE_CUDA
+      model = std::make_unique<llm::GpuModel>(file, max_seq);
+      std::fprintf(stderr, "device: GPU\n");
+#else
+      throw std::runtime_error("--gpu: this llm_generate was built without CUDA (configure with -DLLM_CUDA=ON)");
+#endif
+    } else {
+      model = std::make_unique<llm::CpuModel>(file.weights(), max_seq);
+      std::fprintf(stderr, "device: CPU\n");
+    }
 
     write_out(tok.decode(prompt.data(), static_cast<int>(prompt.size()), true));
     llm::StreamDecoder stream(tok, true);
@@ -148,8 +172,8 @@ int main(int argc, char** argv) {
     }
     const int n_prompt = static_cast<int>(prompt.size());
     const llm::GenerateResult r = greedy
-        ? llm::generate_greedy(model, prompt.data(), n_prompt, opt, on_token)
-        : llm::generate_sample(model, prompt.data(), n_prompt, opt, sampling, on_token);
+        ? llm::generate_greedy(*model, prompt.data(), n_prompt, opt, on_token)
+        : llm::generate_sample(*model, prompt.data(), n_prompt, opt, sampling, on_token);
     write_out(stream.flush());
     std::fputs("\n", stdout);
 

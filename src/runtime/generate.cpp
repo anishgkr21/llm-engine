@@ -11,7 +11,7 @@ namespace {
 // The shared loop. pick(logits, step, result) chooses the token for `step` and may
 // record per-step extras in result; it returns the token.
 template <typename Pick>
-GenerateResult run(CpuModel& model, const int32_t* prompt, int n_prompt, const GenerateOptions& options,
+GenerateResult run(LanguageModel& model, const int32_t* prompt, int n_prompt, const GenerateOptions& options,
                    const std::function<void(int32_t)>& on_token, Pick&& pick) {
   const int max_new = options.max_new_tokens;
   if (!prompt || n_prompt < 1) throw std::invalid_argument("generate: need a prompt of >= 1 tokens");
@@ -47,14 +47,14 @@ GenerateResult run(CpuModel& model, const int32_t* prompt, int n_prompt, const G
 
 }  // namespace
 
-GenerateResult generate_greedy(CpuModel& model, const int32_t* prompt, int n_prompt,
+GenerateResult generate_greedy(LanguageModel& model, const int32_t* prompt, int n_prompt,
                                const GenerateOptions& options,
                                const std::function<void(int32_t)>& on_token) {
   return run(model, prompt, n_prompt, options, on_token,
              [](const float* logits, int vocab, int, GenerateResult&) { return argmax(logits, vocab); });
 }
 
-GenerateResult generate_sample(CpuModel& model, const int32_t* prompt, int n_prompt,
+GenerateResult generate_sample(LanguageModel& model, const int32_t* prompt, int n_prompt,
                                const GenerateOptions& options, const SampleOptions& sampling,
                                const std::function<void(int32_t)>& on_token) {
   const SamplingParams& p = sampling.params;
