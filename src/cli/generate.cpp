@@ -176,6 +176,9 @@ int main(int argc, char** argv) {
         : llm::generate_sample(*model, prompt.data(), n_prompt, opt, sampling, on_token);
     write_out(stream.flush());
     std::fputs("\n", stdout);
+    // stdout is buffered when it is a pipe or file, stderr is not: flush, so that when both
+    // go to one log the text's newline comes before the "generated N tokens" line.
+    std::fflush(stdout);
 
     std::fprintf(stderr, "generated %zu tokens%s:", r.tokens.size(), r.stopped ? " (stopped at EOS)" : "");
     for (int32_t id : r.tokens) std::fprintf(stderr, " %d", id);
