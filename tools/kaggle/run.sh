@@ -46,6 +46,12 @@ LOG="$LLM_OUT/run_$(date -u +%Y%m%dT%H%M%SZ)_${MODE}.log"
 exec > >(tee -a "$LOG") 2>&1
 
 step() { echo; echo "=== $(date -u +%H:%M:%S) $*"; }
+# Runs a command and logs its wall time, so a slow setup step can be attributed.
+timed() {
+  local t0=$SECONDS
+  "$@"
+  echo "    [$((SECONDS - t0)) s] ${*:1:6}"
+}
 
 step "llm-engine $(git -C "$REPO" rev-parse HEAD), mode $MODE, LLM_CUDA=$LLM_CUDA"
 
@@ -113,7 +119,7 @@ make_venv() {
 }
 
 step "Python venv with the pinned packages ($VENV)"
-make_venv
+timed make_venv
 # Kaggle's sitecustomize.py imports wrapt, which the venv does not have, so every Python
 # start printed an error. Clearing PYTHONPATH (94ef485) did not help: the file is found on
 # the base interpreter's own path, which a venv still searches. An empty sitecustomize.py
@@ -126,10 +132,10 @@ mkdir -p "$SHADOW"
 : > "$SHADOW/sitecustomize.py"
 export PYTHONPATH="$SHADOW"
 PY="$VENV/bin/python"
-"$PY" -m pip install -q "pip==$PIP_VERSION"
+timed "$PY" -m pip install -q "pip==$PIP_VERSION"
 "$PY" -m pip --version
-"$PY" -m pip install -q torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
-"$PY" -m pip install -q -r "$REPO/requirements.txt"
+timed "$PY" -m pip install -q torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+timed "$PY" -m pip install -q -r "$REPO/requirements.txt"
 export PATH="$VENV/bin:$PATH"  # cmake and ninja from the venv
 
 step "Environment report"
