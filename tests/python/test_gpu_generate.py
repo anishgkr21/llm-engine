@@ -10,6 +10,10 @@ analyze before changing anything.
 Each case's table (our id, HF id, both top-2 gaps, the token text) and both texts go to
 build/reports/generate_gpu_*.txt. All HF runs and the CLI run happen before this process
 uploads the model. A fast test on a tiny checkpoint checks the shared loop itself.
+
+Tests are parametrized only over cases that exist, so a GPU run has no skips here:
+the CLI test runs for Llama only (TinyLlama has no byte-level tokenizer.bin, D16), and
+there a missing tokenizer or llm_generate fails the test on LLM_CUDA=1 runs.
 Without the CUDA build these skip; with LLM_CUDA=1 they fail.
 """
 
@@ -23,10 +27,15 @@ import pytest
 
 import convert
 import convert_tokenizer as ct
+from cops import cuda_unavailable
 from helpers import PROMPTS, encode, hf_snapshot, make_checkpoint, write_report
 from test_generate import CASES, MAX_NEW, MILESTONE, cli_exe, run_hf_generate
 
 pytestmark = pytest.mark.cuda
+
+CLI_MODELS = ["meta-llama/Llama-3.2-1B"]  # byte-level BPE: tokenizer.bin exists (D16)
+GEN_CASES = [(repo, p) for repo, ps in CASES.items() for p in ps]
+short = lambda repo: repo.split("/")[1]
 
 
 def test_tiny_gpu_greedy_is_the_forward_argmax_loop(cuda_ops, tmp_path):
@@ -57,8 +66,9 @@ class GpuGeneration:
         self.short_name = repo.split("/")[1]
 
 
-@pytest.fixture(scope="module", params=list(CASES), ids=[r.split("/")[1] for r in CASES])
+@pytest.fixture(scope="module")
 def gpu_generation(request, cuda_ops, converted_model, tmp_path_factory):
+    """Parametrized indirectly with the repo, so each test lists only its real cases."""
     repo = request.param
     try:
         snap = hf_snapshot(repo)
@@ -72,15 +82,14 @@ def gpu_generation(request, cuda_ops, converted_model, tmp_path_factory):
     _, model_bin = converted_model(repo)
 
     cli = None
-    try:
+    if repo in CLI_MODELS:  # a TokenizerError here is an error, not a skip
         ct.convert(snap, tmp / "tokenizer.bin")
-        if cli_exe():
-            r = subprocess.run([str(cli_exe()), "--model", str(model_bin), "--tokenizer", str(tmp / "tokenizer.bin"),
+        exe = cli_exe()
+        if exe is not None:
+            r = subprocess.run([str(exe), "--model", str(model_bin), "--tokenizer", str(tmp / "tokenizer.bin"),
                                 "--tokens", ",".join(map(str, prompts[MILESTONE])), "--max-new", str(MAX_NEW),
                                 "--gpu"], capture_output=True)
             cli = (r.returncode, r.stdout, r.stderr.decode("utf-8", "replace"))
-    except ct.TokenizerError:
-        pass  # TinyLlama: not byte-level BPE (D16); compared by ids only
 
     gc.collect()
     model = cuda_ops.model(model_bin, max_seq=2048)
@@ -89,11 +98,10 @@ def gpu_generation(request, cuda_ops, converted_model, tmp_path_factory):
     gc.collect()
 
 
-@pytest.mark.parametrize("prompt", sorted({p for ps in CASES.values() for p in ps}))
+@pytest.mark.parametrize("gpu_generation,prompt", GEN_CASES, indirect=["gpu_generation"], scope="module",
+                         ids=[f"{short(r)}-{p}" for r, p in GEN_CASES])
 def test_gpu_greedy_tokens_match_hf_generate(gpu_generation, prompt):
     g = gpu_generation
-    if prompt not in g.prompts:
-        pytest.skip(f"{prompt} is not a generation case for {g.short_name}")
     ids, hf = g.prompts[prompt], g.hf[prompt]
     stop = [hf["eos_token_id"]] if isinstance(hf["eos_token_id"], int) else hf["eos_token_id"]
     ours, gaps, stopped = g.model.generate_greedy(ids, MAX_NEW, stop)
@@ -123,10 +131,11 @@ def test_gpu_greedy_tokens_match_hf_generate(gpu_generation, prompt):
                               f"HF {want[first_bad:first_bad + 3]}"
 
 
+@pytest.mark.parametrize("gpu_generation", CLI_MODELS, indirect=True, scope="module", ids=[short(r) for r in CLI_MODELS])
 def test_cli_gpu_streams_the_same_text(gpu_generation):
     g = gpu_generation
     if g.cli is None:
-        pytest.skip("no tokenizer.bin for this model, or llm_generate is not built")
+        cuda_unavailable("llm_generate is not built")  # fails on LLM_CUDA=1 runs
     code, out, err = g.cli
     write_report(f"generate_gpu_cli_{g.short_name}_{MILESTONE}", "llm_generate --gpu stdout:",
                  [out.decode("utf-8", "replace"), "stderr:", err])
@@ -139,6 +148,7 @@ def test_cli_gpu_streams_the_same_text(gpu_generation):
     assert out.decode("utf-8").replace("\r\n", "\n") == PROMPTS[MILESTONE] + gen_text + "\n"
 
 
+@pytest.mark.parametrize("gpu_generation", list(CASES), indirect=True, scope="module", ids=[short(r) for r in CASES])
 def test_gpu_generate_errors_reach_python(gpu_generation):
     from cops import OpError
     m = gpu_generation.model
