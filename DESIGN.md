@@ -14,7 +14,8 @@ A running log of major decisions and the tradeoff behind each one. Newest decisi
 ### D2. Precision: fp32 first, fp16 before benchmarking
 - **Choice:** Phase 1 stores weights in fp32 and computes in fp32. A separate later commit adds fp16 weights with fp32 accumulation, before the Phase 2 benchmarks.
 - **Why:** Comparing an fp32 implementation with HF in fp32 allows a tight tolerance (around 1e-4), so any mismatch is a real bug rather than rounding noise. Converting bf16 to fp32 is exact: a bf16 value is the top 16 bits of an fp32 value.
-- **Tradeoff:** fp32 doubles memory (4.94 GB of weights vs 2.47 GB) and the bytes read per token, so fp32 speed numbers mean nothing. The T4 has no native bf16 math, so fp16 is the realistic low-precision format there. bf16 to fp16 can lose precision on very small weights; we will measure the effect, not assume it.
+- **Tradeoff:** fp32 doubles memory (4.94 GB of weights vs 2.47 GB) and the bytes read per token, so fp32 speed numbers mean nothing.
+- **Amended 2026-12-22 (D27):** the first Phase 2 benchmarks run in **fp32**, as the baseline every later change is measured against. fp16 weights become a later step with their own accuracy check and their own benchmark. fp32 speed numbers are not meaningless as a baseline: they fix bytes per token at 4.94 GB, so the bandwidth analysis and the quantization comparison (Phase 5) start from a known point. The T4 has no native bf16 math, so fp16 is the realistic low-precision format there. bf16 to fp16 can lose precision on very small weights; we will measure the effect, not assume it.
 
 ### D3. Tokenizer: decoding in C++, encoding in Python for Phase 1
 - **Choice:** The converter also writes a `tokenizer.bin` (spec to be written when it is implemented). Phase 1 C++ only *decodes* token ids to text. Prompts are *encoded* in Python with the HF tokenizer inside tests. A C++ encoder, tested against HF's tokenizer, must land before Phase 4 (the server).
@@ -973,3 +974,76 @@ Approved 2026-12-22. Written before any batch-16 code or measurement.
 1. **`test_gpu_generate.py` no longer skips on GPU runs.** The one CLI skip was TinyLlama, which has no byte-level tokenizer.bin (D16). The tests are now parametrized indirectly with module scope, only over cases that exist: generation on the four D17 cases, the CLI on Llama only, the error test on both. For Llama, a tokenizer conversion error is a test error, and a missing `llm_generate` fails through `cuda_unavailable` on LLM_CUDA=1. The two "not a generation case" skips are gone too.
 2. **Venv step:** 24 min against about 1 min before. run.sh's venv commands, the pins and the printed output were the same as at `c680dda`, so it is not our change. The log cannot say which command was slow, because pip runs with `-q` and only the step start was timestamped. run.sh now logs the wall time of venv creation and of each `pip install`.
 3. **`llm_generate`** flushes stdout after the generated text's final newline, before writing "generated N tokens" to stderr. stdout is buffered when it is piped and stderr is not, so in a shared log the newline used to land after the stderr line.
+
+
+## Phase 2: benchmarks
+
+### D27. The benchmark harness and method (17a: our GPU numbers; 17b: baselines and plots)
+Approved 2026-12-22, before any benchmark code. Llama 3.2 1B in fp32 on one Kaggle T4. This is the baseline (D2 amended).
+
+**Bytes per decode token, the denominator of "achieved bandwidth".** These are compulsory bytes: each byte a decode step must read at least once.
+- **Weights:** the q, k, v, o, gate, up and down matrices of every layer (60.8 M parameters, 243 MB per layer, 3.89 GB for 16 layers), the lm_head (the tied embedding table, 1.05 GB), the norm weights, and one embedding row: **4.943 GB** in all.
+- **KV cache:** a step at position p reads (p + 1) × n_layers × 2 × kv_dim × 4 bytes. That is 65,536 bytes per position for Llama: 8.4 MB at p = 127, 134 MB at p = 2047.
+- **Activations** are under 1 MB per step and are left out.
+- **Peak-bandwidth floor (arithmetic, not measured):** 15.4 ms per token at short context, 15.9 ms at p = 2047, so at most about 65 tokens/s on the T4's 320.1 GB/s. llm_bench computes the bytes from the model's config and logs the model.bin data size next to them as a cross-check.
+- **Measured traffic can only be higher.** For example, under grouped-query attention, 4 query warps read each KV head. ncu's DRAM byte counter shows the real traffic.
+
+**What 17a measures** (`llm_bench`, one JSON record per configuration with every raw timing):
+- **Decode** at L ∈ {128, 512, 1024, 2016}.
+  - Each repetition prefills L tokens (not timed), then times 32 greedy steps at positions L … L+31. Each step is a forward pass, the copy of the logits to the host, and the host argmax; the chosen token is fed back.
+  - 2016 + 32 = 2048, the cache's capacity.
+- **TTFT** at T ∈ {16, 128, 512, 1024, 2048}: the time from calling the prefill forward pass (last-row logits) until the first token has been chosen.
+- **Bandwidth ceiling** over 1 GiB:
+  - a read-only kernel: float4 coalesced loads, a sum per thread, one write per block, so the reads dominate;
+  - a device-to-device `cudaMemcpy`, counted as read + write bytes.
+- **Per-op breakdown** of decode steps at L = 128 and L = 2016.
+- **Device memory:** `cudaMemGetInfo` before and after the model loads. GpuModel allocates nothing after construction (D26), so that difference is its footprint.
+
+**Method.**
+- **Two times per step.**
+  - **GPU time:** CUDA events recorded on the default stream immediately before and after `forward()`. It covers every kernel plus the synchronous logits copy.
+  - **Wall time:** `steady_clock` around the whole step, including the host argmax.
+
+  Both are kept. The difference is host-side time the GPU does not hide.
+- **Warmup:** per configuration, one prefill plus 5 decode steps (or one extra prefill, for TTFT), discarded. Then **R = 5** repetitions, each starting with `reset()`.
+- **Statistics:** the per-repetition median over the 32 steps, then across repetitions the median of medians, min–max and the coefficient of variation. Tokens/s is 1 / (median time per token). Achieved bandwidth is compulsory bytes ÷ median GPU time per step.
+- **Token ids** are deterministic pseudo-random ids in [0, vocab): (7919·t + 17) mod vocab for the prompt; decode feeds back its own argmax. There is no C++ encoder (D3), and no kernel branches on values, so the ids cannot change the timing.
+- **Clocks.** The orchestrator samples `nvidia-smi` every 200 ms during each `llm_bench` call: SM and memory clocks, temperature, power, GPU utilization, throttle reasons. The SM clock over busy samples (utilization ≥ 50%) is summarized as median and min. A call is **flagged** when the min is below 0.9 × the median. The clocks are not locked.
+
+**The per-op breakdown (primary source: our event recorder).**
+- `GpuModel` accepts an optional `EventRecorder*`. With one attached, `forward()` records one CUDA event at the start and one after each op, labelled (op, layer).
+- Each op's time is the gap between consecutive events. The gaps sum to the step's GPU time, and include any idle time while the GPU waits for the next launch. That idle time is the launch overhead the breakdown is meant to expose.
+- **Op names:** `tokens_h2d`, `embed`, then per layer `attn_norm, q, k, v, rope_q, rope_k, kv_write, attention, o_proj, add_attn, ffn_norm, gate, up, silu_mul, down, add_mlp`, then `final_norm, lm_head, logits_d2h`. They are summed by name over layers.
+- **With no recorder,** nothing is recorded, so the normal path is unchanged. A test requires the logits to be bit-identical with and without a recorder. The step time is reported both ways, so the recorder's own overhead is visible.
+- **Cross-checks, when the tools exist:**
+  - `nsys profile --capture-range=cudaProfilerApi` around one decode step at L = 128, with `nsys stats` kernel and memcpy summaries saved as text;
+  - `ncu --profile-from-start off --metrics gpu__time_duration.sum,dram__bytes_read.sum,dram__bytes_write.sum` on the same step, giving the real DRAM bytes per kernel.
+
+  `llm_bench` brackets that one step with `cudaProfilerStart/Stop`. A missing tool, or ncu refused by GPU counter permissions (`ERR_NVGPUCTRPERM`), is logged, and the run continues.
+
+**Files.**
+- **`src/cli/bench.cpp` (`llm_bench`):** modes `decode`, `prefill`, `bandwidth`, `breakdown`; JSON lines out. **`src/runtime/event_recorder.{h,cpp}`:** the recorder. **`src/kernels/bench_kernels.cu`:** the read-only kernel.
+- **`bench/run_bench.py`:**
+  - converts the model;
+  - runs `llm_bench` under the clock sampler;
+  - runs nsys and ncu if present;
+  - computes the summaries;
+  - writes `bench/results/<date>_<commit>/summary.json` and `summary.md` (the tables as RESULTS.md quotes them).
+
+  Raw JSON, nvidia-smi samples and the profiler reports go to the run's output (kept in `kaggle_runs/`). The summary files are committed, and the plots join them in 17b.
+- **`run.sh bench`:** a third mode. It does the same setup and build as the test modes, then CTest and the CUDA tests (quick), downloads Llama, runs `bench/run_bench.py`, and collects the outputs. It does not run pytest. The README quotes only benchmarks from commits whose test run passed, and RESULTS records both commits.
+- **Tests:**
+  - fast, no GPU: the summary arithmetic (median of medians, CV, bandwidth, the clock flag) on synthetic records, and compulsory bytes against a hand count for a tiny config;
+  - cuda: `llm_bench` in every mode on a tiny checkpoint produces well-formed records; the breakdown's gaps sum to the step time; logits with a recorder equal logits without, bit for bit.
+
+**17b (later):**
+- the baselines on the same T4: our CPU engine (decode at L = 128 and 512, TTFT at T = 16 and 128), HF in fp32 with `sdpa` in a second pinned venv with CUDA torch (falling back to Kaggle's preinstalled torch, version recorded, if the install is too slow), and llama.cpp with an F32 GGUF;
+- the plots;
+- the RESULTS write-up.
+
+**How Phase 2 feeds the research question.** Time per token ≈ (bytes ÷ achieved bandwidth) + time that doesn't scale with bytes. The breakdown gives f, the fraction of a step spent streaming weights; the bandwidth numbers give how close that streaming is to the ceiling. A change that removes a fraction r of the weight bytes then has a predicted speedup of at most 1 / (1 − f·r).
+- **Unstructured sparsity** stored densely (masks) removes no bytes, so r = 0.
+- **Sparse storage in CSR** costs a 4-byte index per nonzero. In fp32 that reads as many bytes as dense at 50% sparsity, and the gathers lower the achieved bandwidth.
+- **Quantization** removes bytes directly.
+
+Phase 5 tests these predictions against measurements.
