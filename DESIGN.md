@@ -959,3 +959,17 @@ Approved 2026-12-22. Written before any batch-16 code or measurement.
   - the drift tool reports zero difference when given the CPU's own logits.
 
   The stand-in's numbers are the models', not the GPU's, and are not recorded. **nvcc has not compiled any of batch 16 yet.**
+
+**Status: T4 run at `97e0fe6` (2026-12-22), batch 16 passed** (RESULTS section 19). This was the first nvcc build of batch 16. Clean build, 42/42 targets. `run_cuda_tests` under memcheck: 24 tests, 0 errors, 0 bytes leaked. pytest: 262 passed, 3 skipped (see the first fix below), 0 failed.
+- **Rule 1 (wiring) held:** 294/294 and 402/402 checkpoints equal the standalone GPU ops, 0 bits off.
+- **Rule 2 held:** 0 failing checkpoints. End to end, the worst was 6.73e-06 (TinyLlama paragraph `final_norm`; the CPU's worst there was 5.38e-06); isolated, 2.51e-06.
+- **Rule 3 held:** top-1 equal to HF at every position of all six runs.
+- **Rule 4 held:** all four greedy cases and `llm_generate --gpu` match HF `generate`.
+- **Decode = prefill** was bit-identical on both models.
+- **16a:** SiLU equals its model on every element; the worst error was 0.573 of A.
+- **GPU against CPU** (dev-PC replay of the saved logits): at most 6.2e-07 of the largest logit, the same top-1 everywhere, and 5.6–12.9% of the logits bit-identical. The GPU sums in fp32 and the CPU in double (D11), so equal bits are the exception and are not expected.
+
+**Fixes after this run (2026-12-22):**
+1. **`test_gpu_generate.py` no longer skips on GPU runs.** The one CLI skip was TinyLlama, which has no byte-level tokenizer.bin (D16). The tests are now parametrized indirectly with module scope, only over cases that exist: generation on the four D17 cases, the CLI on Llama only, the error test on both. For Llama, a tokenizer conversion error is a test error, and a missing `llm_generate` fails through `cuda_unavailable` on LLM_CUDA=1. The two "not a generation case" skips are gone too.
+2. **Venv step:** 24 min against about 1 min before. run.sh's venv commands, the pins and the printed output were the same as at `c680dda`, so it is not our change. The log cannot say which command was slow, because pip runs with `-q` and only the step start was timestamped. run.sh now logs the wall time of venv creation and of each `pip install`.
+3. **`llm_generate`** flushes stdout after the generated text's final newline, before writing "generated N tokens" to stderr. stdout is buffered when it is piped and stderr is not, so in a shared log the newline used to land after the stderr line.

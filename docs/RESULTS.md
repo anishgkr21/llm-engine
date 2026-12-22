@@ -315,6 +315,8 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 17) | 21 run, 0 failed; 0 errors, 0 bytes leaked | D25 | 2026-12-21, `5a37dfb` |
 | `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 18) | 233 passed, 0 failed, 71 deselected, in 621.10 s | D25 | 2026-12-21, `c680dda` |
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 18) | 23 run, 0 failed; 0 errors, 0 bytes leaked | D25 | 2026-12-21, `c680dda` |
+| `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 19) | 262 passed, 3 skipped, 0 failed, 71 deselected, in 781.42 s | D26 | 2026-12-22, `97e0fe6` |
+| `run_cuda_tests` under `compute-sanitizer` memcheck (section 19) | 24 run, 0 failed; 0 errors, 0 bytes leaked | D26 | 2026-12-22, `97e0fe6` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -806,13 +808,63 @@ TinyLlama 1.1B (T = 101):
 - **Bit for bit, the random rows equal the model's dev-PC predictions.** The ratios and err/ref values in the random table are exactly those the fp32 model gave against the CPU op on the dev PC before this run. That follows from rule 1: when the GPU equals the model bit for bit, any comparison gives the model's numbers.
 - **Other reports:** byte-identical to section 17's, except `environment.txt` and `gpu_weights_*` (load-time upload rate: Llama 1.125 s).
 
+## 19. CUDA: Kaggle T4 session at `97e0fe6` (16: the GPU forward pass and GPU generation)
+
+One run of `run.sh fast` with `LLM_CUDA=1` at **`97e0fe6`** on 2026-12-22, 17:12:04 UTC (`run_20261222T171204Z_fast.log`; it created the venv). Everything is in `kaggle_runs/2026-12-22_97e0fe6/` (git-ignored). *Machine:* as in section 13. This is the first nvcc build of batch 16 (D26): SiLU on `exp_rn`, the residual add, `GpuModel`, and generation on the GPU.
+
+| Result | Value |
+|---|---|
+| Build | fresh configure; 42/42 targets, no warnings |
+| CTest | `unit_tests`, `cuda_tests` passed |
+| `run_cuda_tests` under memcheck | 24 tests, 0 failed; 0 errors; 0 bytes leaked |
+| pytest, `-m "not slow or cuda"` | **262 passed**, 3 skipped, 0 failed, 71 deselected, in 781.42 s |
+| The 3 skips | `test_gpu_generate.py`: TinyLlama paragraph and unicode (not generation cases) and the TinyLlama CLI test (no byte-level tokenizer.bin, D16). Removed after this run: the tests are now parametrized only over real cases, and the CLI test fails on a GPU run if its inputs are missing. |
+| Venv step | 24 min 23 s (17:12:05 to 17:36:28), against about 1 min in sections 15–18. Same commands, same pins and the same printed output as section 18; the log has no per-command times, so the slow command cannot be identified from it. run.sh now logs each install command's wall time. |
+| `wrapt` messages | 1, while the venv was created |
+
+**The four-part rule of D26 held on every part:**
+1. **Wiring, bitwise:** every checkpoint of the paragraph forward pass equals the standalone GPU op on the traced inputs: 294 of 294 (Llama, T = 92) and 402 of 402 (TinyLlama, T = 101), 0 bits off. So the forward pass equals its fp32 model. The tiny synthetic checkpoints also passed wiring, HF end to end, and decode from position 0 (`gpu_forward_tiny_*`).
+2. **D13 tolerances against HF:** 0 failing checkpoints anywhere. End to end (≤ 1e-4):
+
+| Model | Prompt (T) | Worst err/ref (checkpoint) | Logits err/ref | Logits max abs error | CPU logits err/ref (section 3) |
+|---|---|---|---|---|---|
+| Llama 3.2 1B | short (6) | 2.448e-06 (`layer07.gate`) | 4.831e-07 | 1.073e-05 | 4.509e-07 |
+| Llama 3.2 1B | paragraph (92) | 3.738e-06 (`layer06.attn_out`) | 7.838e-07 | 2.193e-05 | 1.022e-06 |
+| Llama 3.2 1B | unicode (32) | 2.681e-06 (`layer10.attn_out`) | 7.529e-07 | 2.003e-05 | 7.170e-07 |
+| TinyLlama 1.1B | short (6) | 3.089e-06 (`final_norm`) | 8.992e-07 | 1.812e-05 | 6.389e-07 |
+| TinyLlama 1.1B | paragraph (101) | 6.730e-06 (`final_norm`) | 1.001e-06 | 2.551e-05 | 9.728e-07 |
+| TinyLlama 1.1B | unicode (41) | 3.342e-06 (`final_norm`) | 1.112e-06 | 3.242e-05 | 8.505e-07 |
+
+   Isolated layers on paragraph (≤ 1e-5): worst 2.511e-06 (Llama `layer04.attn_out`) and 1.417e-06 (TinyLlama `layer09.o_proj`); head logits 3.408e-07 and 4.116e-07.
+3. **Top-1, strict:** equal to HF at every position of all six runs (6/6, 92/92, 32/32, 6/6, 101/101, 41/41). The smallest HF top-2 gap was 3.756e-03 (TinyLlama unicode, position 21).
+4. **Greedy generation:** all four D17 cases MATCH HF `generate` for 32 tokens (Llama short, paragraph, unicode; TinyLlama short). The smallest top-2 gap along a generated sequence was 0.0090 (Llama paragraph), the same as HF's to 4 decimals. `llm_generate --gpu` passed its test (Llama short) and, in the log's demo step, printed "The capital of France is Paris. It is the most populous city in France and the country’s capital and largest city. Paris is the most populous urban area in the European Union and the", the same 32 ids as HF (exit 0).
+
+**Decode = prefill:** on paragraph, the prefill's last row and 4 single-token decode steps were bit-identical to the full run's rows on both models (`gpu_forward_decode_*`). `gpu_forward_check` passed under memcheck on both tiny checkpoints with 0 errors.
+
+**16a SiLU on exp_rn:** `bits_off_model` 0 on every element of the 7 random cases (including `uniform [-110, 110]` and every pair of special values) and of every real layer. In the domain, the worst error was 0.573 of the derived bound A = 6.9745 u on real layers and 0.561 on random cases; max 3 ULP against the CPU op. Against HF's `mlp_act`: worst err/ref 1.064e-07 (Llama) and 9.468e-08 (TinyLlama). Largest |gate| seen: 26.967 and 20.419. **16b add:** bit-identical to the float32 add on every case.
+
+**GPU against CPU (dev-PC replay, reported, not gated).** `tools/gpu_cpu_drift.py` ran the CPU model on the dev PC on the ids saved by the T4 run and compared the all-positions logits (`gpu_cpu_drift.txt`, kept in the run folder):
+
+| Model | Prompt (T) | Max abs diff | Max \|logit\| (CPU) | err/ref | Logits bit-identical | Top-1 equal |
+|---|---|---|---|---|---|---|
+| Llama 3.2 1B | short (6) | 1.335e-05 | 2.221e+01 | 6.012e-07 | 8.63% | 6/6 |
+| Llama 3.2 1B | paragraph (92) | 1.335e-05 | 2.798e+01 | 4.771e-07 | 5.56% | 92/92 |
+| Llama 3.2 1B | unicode (32) | 1.562e-05 | 2.660e+01 | 5.871e-07 | 5.93% | 32/32 |
+| TinyLlama 1.1B | short (6) | 1.240e-05 | 2.015e+01 | 6.152e-07 | 11.72% | 6/6 |
+| TinyLlama 1.1B | paragraph (101) | 1.240e-05 | 2.549e+01 | 4.864e-07 | 12.88% | 101/101 |
+| TinyLlama 1.1B | unicode (41) | 1.240e-05 | 2.915e+01 | 4.253e-07 | 7.11% | 41/41 |
+
+The GPU (fp32 sums) and the CPU (double sums, D11) differ by at most 6.2e-07 of the largest logit, below each one's distance from HF (up to 1.1e-06), and agree on the top token at every position.
+
+**Other:** the weight upload at load time took 1.081 s for Llama (4.57 GB/s) and 0.943 s for TinyLlama, from pageable memory; this is not a bandwidth benchmark. No forward-pass or generation speed was measured.
+
 ## Not yet measured
 
 - **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
 - **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
 - **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
 - **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
-- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). So does the naive matmul (D24, section 16). RoPE and the GPU KV cache are bit-identical to the CPU ops, and `exp_rn` equals its model with a worst error of 0.94 ULP over every float in [−104, 88.72] (D25, section 17). The naive attention kernel equals its fp32 model bit for bit and is within its derived bound on every element, at most 0.151 of it on real layers (D25, section 18). Every naive Phase 1 kernel now has a GPU version; the GPU forward pass that chains them does not exist yet. No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
+- **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). So does the naive matmul (D24, section 16). RoPE and the GPU KV cache are bit-identical to the CPU ops, and `exp_rn` equals its model with a worst error of 0.94 ULP over every float in [−104, 88.72] (D25, section 17). The naive attention kernel equals its fp32 model bit for bit and is within its derived bound on every element, at most 0.151 of it on real layers (D25, section 18). Every naive Phase 1 kernel now has a GPU version, and the GPU forward pass that chains them equals its fp32 model (bitwise wiring check), meets D13's tolerances against HF, and generates the same greedy tokens as HF on the D17 cases (D26, section 19). No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
 - **C++ encoder:** not implemented; prompts are still encoded in Python.
