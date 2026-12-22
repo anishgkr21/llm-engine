@@ -4,8 +4,8 @@
 // Conventions:
 //   - Every array argument is a DEVICE pointer, fp32 row-major as in cpu_ops.h.
 //   - Arithmetic is fp32, so results are not bit-identical to the CPU ops (which sum in
-//     double, D11). They are checked against them: at most 4 ULP and
-//     err/ref <= 1e-6 (D23). Compiled without --use_fast_math.
+//     double, D11). Each kernel equals an fp32 model bit for bit and is within a bound
+//     derived before measuring of its CPU op (D23-D26). Compiled without --use_fast_math.
 //   - Ops are launched on the default stream and return without waiting. Errors in
 //     the launch itself throw (CUDA_CHECK); errors while the kernel runs show up at
 //     the next synchronizing call (cudaDeviceSynchronize, cudaMemcpy).
@@ -32,10 +32,12 @@ void embed(const float* table, int vocab, int dim, const int32_t* tokens, int T,
 // fixed summation order gives the same bits on every run.
 void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* out);
 
-// SwiGLU's elementwise part, in fp32: out[i] = gate[i] / (1 + exp(-gate[i])) * up[i]
-// (silu(gate) * up), n elements. out may equal gate or up. For gate below about -88,
-// expf(-gate) overflows to inf and the result is -0 (times up), where the exact value
-// is a tiny subnormal: an absolute error below 1e-37 (D23).
+// SwiGLU's elementwise part, in fp32 (D26 16a):
+//   out[i] = fl(fl(gate[i] / fl(1 + exp_rn(-gate[i]))) * up[i])   (silu(gate) * up), n elements.
+// Bit for bit equal to tools/silu_fp32_model.py, and within 6.97 u relative of the CPU op
+// where every intermediate is normal (g >= -80, ...). For gate below about -88.7,
+// exp_rn(-gate) is inf and the result is -0 (times up), where the exact value is a tiny
+// subnormal. out may equal gate or up.
 void silu_mul(const float* gate, const float* up, int64_t n, float* out);
 
 // Linear layer without bias, as llm::cpu::matmul, in fp32 (D24):

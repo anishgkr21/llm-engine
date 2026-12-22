@@ -1,17 +1,12 @@
-"""CUDA SiLU-multiply, silu(gate) * up (src/kernels/cuda_ops.cu, DESIGN.md D23), against
-the CPU op through the llm_cuda_ops bridge.
+"""CUDA SiLU-multiply, silu(gate) * up (src/kernels/cuda_ops.cu, DESIGN.md D26 16a), against
+its fp32 model and the CPU op, through the llm_cuda_ops bridge.
 
-The bound (D23): err/ref <= GPU_MAX_REL (1e-6) against the CPU op on every element,
-and at most GPU_MAX_ULP (4) ULP in the ULP domain: |gate| <= 20 (where HF's fp32 result
-was measured within 2 ULP of exact, D13) and gate either 0 or a normal fp32 number.
-Outside it the ULP count is reported, not bounded:
-  - below gate ~ -88, fp32 expf(-gate) overflows and the result is -0 where the exact
-    value is a subnormal (HF's "1572 ULP" case, D13): thousands of ULP, < 1e-37 absolute;
-  - for a subnormal gate, the fp32 intermediate gate / 2 underflows to +-0 (half of the
-    smallest subnormal rounds to 0), so the result is +-0, or NaN times +-inf, where the
-    CPU's double intermediate keeps the value. HF's fp32 silu does the same as ours.
-For the special values, whose fp32 results are exactly determined, the GPU outside the
-domain must equal the fp32 formula bit for bit.
+Rule 1: the GPU equals tools/silu_fp32_model.py bit for bit on every element, special
+values included (NaN in the same places; payloads are not compared).
+Rule 2: where every intermediate is normal (silu_fp32_model.in_domain: g >= -80, g == 0 or
+|g| >= 2^-124, 2^-126 <= |y| <= 2^127 or y == 0), every element is within A |cpu| of the
+CPU op, A = 6.9745 u = 4.157e-7, derived in D26 before measuring.
+Reported: max ULP and err/ref against the CPU op, and err/ref against HF's mlp_act.
 Without the CUDA build these skip; with LLM_CUDA=1 they fail.
 """
 
@@ -20,46 +15,37 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from helpers import GPU_MAX_REL, GPU_MAX_ULP, max_errors, ulp_diff, write_report
+from helpers import max_errors, ulp_diff, write_report
+from silu_fp32_model import bounds, in_domain, model_silu_mul
 
 pytestmark = pytest.mark.cuda
 
-ULP_RANGE = 20.0  # |gate| <= this: ULP-bounded (D23)
-HEADER = (f"{'case':28} {'n':>8} {'max_ulp_|g|<=20':>16} {'max_ulp_outside':>16} {'err/ref_vs_cpu':>14} "
-          f"{'max_ulp_vs_exact_|g|<=20':>24}")
+R_BOUND, A_BOUND = bounds()
+HEADER = (f"{'case':28} {'n':>8} {'bits_off_model':>14} {'in_domain':>9} {'max_err/allowed':>15} "
+          f"{'max_ulp_vs_cpu':>14} {'err/ref_vs_cpu':>14}")
 
 
-def exact_silu_mul(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
-    g = gate.astype(np.float64)
-    with np.errstate(over="ignore"):  # exp(1000) -> inf on purpose: g / inf = -0 is the right limit
-        return (g / (1 + np.exp(-g)) * up.astype(np.float64)).astype(np.float32)
-
-
-def ulp_domain(gate: np.ndarray) -> np.ndarray:
-    """Where the ULP bound applies: |gate| <= 20, and gate is 0 or a normal fp32 number."""
-    a = np.abs(gate)
-    return (a <= ULP_RANGE) & ((a >= np.finfo(np.float32).tiny) | (gate == 0))
-
-
-def fp32_formula(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
-    """The kernel's expression evaluated in numpy float32. Exactly the GPU's result for
-    inputs where expf is exact (0, +-inf, and arguments whose exp is 0, 1 or inf)."""
-    with np.errstate(all="ignore"):
-        return gate / (np.float32(1) + np.exp(-gate)) * up
+def bits_off(gpu: np.ndarray, model: np.ndarray) -> int:
+    """Elements whose bits differ (NaN against NaN counts as equal)."""
+    both_nan = np.isnan(gpu) & np.isnan(model)
+    return int(np.count_nonzero((gpu.view(np.uint32) != model.view(np.uint32)) & ~both_nan))
 
 
 def check(name: str, gpu: np.ndarray, cpu: np.ndarray, gate: np.ndarray, up: np.ndarray, rows: list):
     """Append a report row; return a failure description or None."""
-    inside = ulp_domain(gate)
-    ulp = ulp_diff(gpu, cpu)
-    ulp_in = int(ulp[inside].max()) if inside.any() else 0
-    ulp_out = int(ulp[~inside].max()) if (~inside).any() else 0
-    _, _, rel = max_errors(gpu, cpu)
-    ulp_exact = int(ulp_diff(gpu, exact_silu_mul(gate, up))[inside].max()) if inside.any() else 0
-    ok = ulp_in <= GPU_MAX_ULP and rel <= GPU_MAX_REL
-    rows.append(f"{name:28} {gpu.size:8d} {ulp_in:16d} {ulp_out:16d} {rel:14.3e} {ulp_exact:24d}  "
+    off = bits_off(gpu, model_silu_mul(gate, up))
+    dom = in_domain(gate, up)
+    g64, c64 = gpu[dom].astype(np.float64), cpu[dom].astype(np.float64)
+    err = np.abs(g64 - c64)
+    allowed = A_BOUND * np.abs(c64)
+    ratio = float(np.max(np.where(err == 0, 0.0, err / np.where(allowed == 0, np.inf, allowed)))) if dom.any() else 0.0
+    over = int(np.count_nonzero(err > allowed))
+    ulp = int(ulp_diff(gpu[dom], cpu[dom]).max()) if dom.any() else 0
+    _, _, rel = max_errors(gpu[dom], cpu[dom]) if dom.any() else (0, 0, 0.0)
+    ok = off == 0 and over == 0
+    rows.append(f"{name:28} {gpu.size:8d} {off:14d} {int(dom.sum()):9d} {ratio:15.3f} {ulp:14d} {rel:14.3e}  "
                 f"{'ok' if ok else 'FAIL'}")
-    return None if ok else (name, ulp_in, rel)
+    return None if ok else (name, off, over)
 
 
 def test_silu_mul_within_bound_of_cpu_random(cuda_ops, ops):
@@ -70,6 +56,7 @@ def test_silu_mul_within_bound_of_cpu_random(cuda_ops, ops):
             rng.standard_normal(20000) * 4,
             [0.0, -0.0, 1e-30, -1e-30, 20.0, -20.0, 88.0, -88.0, 100.0, -100.0, -1000.0]]),
         "uniform [-20, 20]": rng.uniform(-20, 20, 50000),
+        "uniform [-110, 110]": rng.uniform(-110, 110, 50000),  # past both ends of the domain and of exp_rn
         "n = 1": np.array([-3.5]),
         "n = 257": rng.standard_normal(257) * 4,
         "n = 92 x 8192": rng.standard_normal(92 * 8192) * 4,
@@ -86,22 +73,12 @@ def test_silu_mul_within_bound_of_cpu_random(cuda_ops, ops):
 
 
 def test_silu_mul_special_values_and_aliasing(cuda_ops, ops):
-    specials = np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 1e-45, -1e-45, 3.4e38, -3.4e38], dtype=np.float32)
+    specials = np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 1e-45, -1e-45, 3.4e38, -3.4e38, -88.0, -89.0,
+                         -104.5, 90.0], dtype=np.float32)
     gate = np.repeat(specials, len(specials))
     up = np.tile(specials, len(specials))  # every pair of special values
-    gpu, cpu = cuda_ops.silu_mul(gate, up), ops.silu_mul(gate, up)
-    dom = ulp_domain(gate)
-    # In the domain: NaN exactly where the CPU gives NaN (0 * inf), the rest within the bound.
-    assert np.array_equal(np.isnan(gpu[dom]), np.isnan(cpu[dom]))
-    ok = dom & ~np.isnan(cpu)
-    assert int(ulp_diff(gpu[ok], cpu[ok]).max()) <= GPU_MAX_ULP
-    # Outside (gate +-inf, +-3.4e38, +-1e-45): the fp32 result is exactly determined, so
-    # the GPU must match it bit for bit (NaN where it is NaN), e.g. silu(-inf) = -inf/inf.
-    f32 = fp32_formula(gate, up)
-    out = ~dom
-    assert np.array_equal(np.isnan(gpu[out]), np.isnan(f32[out]))
-    both = out & ~np.isnan(f32)
-    assert np.array_equal(gpu[both].view(np.uint32), f32[both].view(np.uint32))
+    rows = []
+    assert check("every pair of specials", cuda_ops.silu_mul(gate, up), ops.silu_mul(gate, up), gate, up, rows) is None, rows
 
     # Writing into gate's or up's buffer gives the same bits as a separate output.
     rng = np.random.default_rng(21)

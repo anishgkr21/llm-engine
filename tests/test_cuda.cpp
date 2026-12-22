@@ -655,23 +655,45 @@ TEST(cuda_kv_cache_matches_cpu_cache) {
   }
 }
 
-// llm::cuda::silu_mul against llm::cpu::silu_mul within the D23 bound (4 ULP for
-// |gate| <= 20), out of place and into gate's buffer. Also runs under compute-sanitizer.
-TEST(cuda_silu_mul_matches_cpu_within_bound) {
-  const int64_t n = 1000;  // not a multiple of 256: the last block is partly used
-  std::vector<float> gate(n), up(n), want(n);
-  for (int64_t i = 0; i < n; ++i) {
-    gate[i] = -20.0f + 40.0f * static_cast<float>(i) / static_cast<float>(n - 1);
-    up[i] = std::cos(0.11f * static_cast<float>(i)) * 2.0f;
+// The kernel's arithmetic on the host (D26 16a): exp_rn_host, then fp32 add, divide, multiply.
+static float silu_mul_host(float g, float up) {
+  const float d = 1.0f + exp_rn_host(-g);
+  const float s = g / d;
+  return s * up;
+}
+
+// llm::cuda::silu_mul equals its host copy bit for bit (gates across [-20, 20] plus the
+// specials), out of place and into gate's buffer, and stays within the derived bound
+// A = 6.9745 u of the CPU op on the ordinary inputs. Also runs under compute-sanitizer.
+TEST(cuda_silu_mul_matches_host_model_bitwise) {
+  std::vector<float> gate, up;
+  for (int i = 0; i < 1000; ++i) {  // not a multiple of 256: the last block is partly used
+    gate.push_back(-20.0f + 40.0f * static_cast<float>(i) / 999.0f);
+    up.push_back(std::cos(0.11f * static_cast<float>(i)) * 2.0f);
   }
-  llm::cpu::silu_mul(gate.data(), up.data(), n, want.data());
+  const int n_ordinary = static_cast<int>(gate.size());
+  for (const float g : {0.0f, -0.0f, 1e-30f, -80.0f, -88.0f, -90.0f, -105.0f, 90.0f, 105.0f, INFINITY, -INFINITY, NAN}) {
+    gate.push_back(g);
+    up.push_back(1.5f);
+  }
+  const int64_t n = static_cast<int64_t>(gate.size());
+  std::vector<float> cpu(n);
+  llm::cpu::silu_mul(gate.data(), up.data(), n, cpu.data());
   try {
     llm::DeviceBuffer d_gate = upload(gate), d_up = upload(up), d_out(n * sizeof(float));
     llm::cuda::silu_mul(d_gate.as<const float>(), d_up.as<const float>(), n, d_out.as<float>());
     const std::vector<float> got = download<float>(d_out);
-    int64_t worst = 0;
-    for (int64_t i = 0; i < n; ++i) worst = std::max(worst, ulp_distance(got[i], want[i]));
-    CHECK(worst <= 4);
+    bool same = true;
+    double worst = 0;
+    for (int64_t i = 0; i < n; ++i) {
+      const float want = silu_mul_host(gate[i], up[i]);
+      same = same && ((std::isnan(got[i]) && std::isnan(want)) || std::memcmp(&got[i], &want, sizeof(float)) == 0);
+      if (i < n_ordinary && cpu[i] != 0.0f) {
+        worst = std::max(worst, std::fabs(static_cast<double>(got[i]) - cpu[i]) / std::fabs(static_cast<double>(cpu[i])));
+      }
+    }
+    CHECK(same);
+    CHECK(worst <= 6.9745 * 0x1p-24);
     llm::cuda::silu_mul(d_gate.as<const float>(), d_up.as<const float>(), n, d_gate.as<float>());  // into gate
     const std::vector<float> in_place = download<float>(d_gate);
     CHECK(std::memcmp(in_place.data(), got.data(), got.size() * sizeof(float)) == 0);

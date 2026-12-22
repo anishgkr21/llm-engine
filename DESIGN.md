@@ -458,7 +458,7 @@ Approved 2026-12-19, with the bound below, before anything was measured.
   - **Why two measures:** err/ref alone hides large relative errors on small outputs; ULP alone says nothing about where the errors sit in a row.
   - **Also reported:** ULPs against an exact float64 computation, and the error against HF on real activations.
   - **If a measurement exceeds the bound,** we write down why before changing anything (D13).
-  - **Superseded for RMSNorm (2026-12-21):** RMSNorm missed 4 ULP on the T4. It now must equal its fp32 model bit for bit and stay within `worst_case_ulp(dim)` of the CPU op (the decision at the end of this entry). The 4-ULP bound still applies to SiLU-multiply.
+  - **Superseded for RMSNorm (2026-12-21):** RMSNorm missed 4 ULP on the T4. It now must equal its fp32 model bit for bit and stay within `worst_case_ulp(dim)` of the CPU op (the decision at the end of this entry). The 4-ULP bound then applied only to SiLU-multiply, until D26 16a (2026-12-22) moved SiLU to exp_rn with its own fp32 model and derived bound; `GPU_MAX_ULP` is gone.
 - **Compiler settings.** No `--use_fast_math`. nvcc's defaults give correctly rounded `sqrtf` and division, and `expf` within 2 ULP. Contraction of `a*b + c` into one fused multiply-add stays on: it rounds once instead of twice, which only makes results more accurate. It does mean the GPU's sum of squares is not the same expression as a naive fp32 loop.
 - **RMSNorm kernel (12a, `llm::cuda::rmsnorm`).** One block per row, 256 threads.
   - Each thread sums the squares of elements `i`, `i+256`, … in fp32.

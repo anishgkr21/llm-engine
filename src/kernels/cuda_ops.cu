@@ -83,16 +83,17 @@ __global__ void rmsnorm_kernel(const float* x, const float* w, int dim, float ep
   for (int i = threadIdx.x; i < dim; i += blockDim.x) yr[i] = __fmul_rn(w[i], __fmul_rn(xr[i], inv_rms));
 }
 
-// SiLU-multiply: one thread per element, 64-bit index (n reaches T * hidden_dim).
-// Consecutive threads read consecutive elements, so accesses are coalesced. The
-// formula is the CPU op's, in fp32: expf (within 2 ULP without fast-math), one add,
-// a correctly rounded division, one multiply. out may alias gate or up: each element
+// SiLU-multiply: one thread per element, 64-bit index (n reaches T * hidden_dim) (D26 16a).
+// Consecutive threads read consecutive elements, so accesses are coalesced.
+// out = fl(fl(g / fl(1 + exp_rn(-g))) * up): exp_rn (the softmax's exp, D25 14c) and three
+// round-to-nearest intrinsics, so tools/silu_fp32_model.py repeats it bit for bit (expf is
+// not specified to the bit). Negating g is exact. out may alias gate or up: each element
 // is read and then written by the same thread, so no __restrict__.
 __global__ void silu_mul_kernel(const float* gate, const float* up, int64_t n, float* out) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) {
     const float g = gate[i];
-    out[i] = g / (1.0f + expf(-g)) * up[i];
+    out[i] = __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, exp_rn(-g))), up[i]);
   }
 }
 
