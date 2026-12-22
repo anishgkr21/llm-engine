@@ -842,3 +842,89 @@ Plan approved 2026-12-21:
   - plus the GPU KV cache.
 
   The GPU forward pass that chains them is not built yet, and no GPU speed has been measured.
+
+### D26. The GPU forward pass (16a SiLU on exp_rn, 16b residual add, 16c GpuModel, 16d GPU generation)
+Approved 2026-12-22. Written before any batch-16 code or measurement.
+
+**What gets built.**
+- **16a. SiLU-multiply on exp_rn.** The kernel becomes `out = __fmul_rn(__fdiv_rn(g, __fadd_rn(1, exp_rn(-g))), up)`. It drops `expf`, which nvcc does not document bit for bit. Every operation is now round-to-nearest, so an fp32 model (`tools/silu_fp32_model.py`) repeats it exactly. This retires the 4-ULP rule of D23, the last kernel still under it.
+- **16b. Residual add.** `x[i] = __fadd_rn(x[i], y[i])`, in place. This is one correctly rounded fp32 add, the same operation as the CPU's `add_inplace`. So it must equal the CPU (and numpy's float32 add) bit for bit, with no tolerance.
+- **16c. `llm::GpuModel`.** The CPU forward pass (D10) with every op replaced by its verified GPU op. The order of operations is the same, and so are the trace names.
+- **16d. Generation on either model.** A shared interface, `llm::LanguageModel`, provides `config`, `max_seq`, `reset` and `forward`. `CpuModel` and `GpuModel` both implement it, and `generate_greedy` and `generate_sample` take it, so there is one loop for both models. The GPU returns logits to the host, where the CPU sampler picks the token (argmax for greedy). `llm_generate --gpu` selects the GPU model.
+
+**16a. The SiLU bound (derived before measuring).** Let u = 2^−24 and E = 1.4873, exp_rn's ULP bound (D25 14c). The exact result is y = g·up / (1 + e^−g).
+1. **exp.** ê = exp_rn(−g). For a normal result, |ê − e^−g| ≤ E·ulp(e^−g) ≤ 2Eu·e^−g. When e^−g is subnormal or flushed to 0 (g > 87.3), the error is at most E·2^−149 in absolute terms.
+2. **Add.** d = fl(1 + ê). Relative to 1 + e^−g, this is (1 + η)(1 + δ1), with |δ1| ≤ u and |η| ≤ 2Eu·e^−g/(1 + e^−g) + 2^−148 ≤ 2Eu + 2^−148, because 1 + e^−g ≥ 1.
+3. **Divide, then multiply.** Each rounds once: δ2 and δ3, each at most u in magnitude.
+4. **Total.** out / y = (1 + δ2)(1 + δ3) / ((1 + η)(1 + δ1)), so |out − y| ≤ R·|y| with R = (1 + u)² / ((1 − 2Eu − 2^−148)(1 − u)) − 1 = **5.9745 u = 3.561e-7**.
+5. **Against the CPU op,** which rounds a double result once (≤ u|y|, plus about 2^−50 from the double arithmetic), the test allows |gpu − cpu| ≤ A·|cpu| with A = (R + u + 2^−50)/(1 − u − 2^−50) = **6.9745 u = 4.157e-7**. The max ULP distance is reported next to it.
+- **Domain.** The relative argument needs every intermediate to be normal. It holds when:
+  - g is finite, with g ≥ −80 and either g = 0 or |g| ≥ 2^−124. That keeps ê normal and |s| = |g|/(1 + e^−g) ≥ 2^−125;
+  - up is finite;
+  - y is 0, or 2^−126 ≤ |y| ≤ 2^127. A result just above 2^−126 that rounds into the subnormals is still off by at most 2^−150 ≤ u|y|.
+
+  Outside the domain, for example g < −88.7, where ê = inf and the result is −0, only rule 1 applies.
+- **Rule 1:** the GPU equals `model_silu_mul` (`model_exp`, then numpy float32 add, divide and multiply) bit for bit, everywhere including special values. NaN must appear in the same places; its payload is not compared.
+- **Rule 2:** in the domain, every element is within A·|cpu| of the CPU op.
+- **Reported:** err/ref against the CPU op and against HF's `mlp_act`, and max ULP against the CPU op.
+
+**16c. Buffers and memory (fixed at construction, no allocation during forward).** Scratch is allocated for R = max_seq rows. max_seq must be between 1 and 2048, the attention kernel's shared-memory limit (D25 15), so R ≤ 2048. Sizes for Llama 3.2 1B (dim 2048, q_dim 2048, kv_dim 512, hidden 8192, vocab 128256) at R = 2048:
+
+| buffer | shape | MiB |
+|---|---|---|
+| x (residual stream), h (norm / projection output) | 2 × [R, dim] | 32 |
+| q (RoPE in place), att | 2 × [R, q_dim] | 32 |
+| k, v (this call's rows before the cache write) | 2 × [R, kv_dim] | 8 |
+| gate (SiLU in place), up | 2 × [R, hidden] | 128 |
+| RoPE cos, sin for positions 0 .. R−1 | 2 × [R, head_dim] | 1 |
+| token ids | [R] int32 | 0.01 |
+| logits | [256, vocab] | 125.25 |
+| KV cache (`DeviceKVCache`, D25 14b) | 2 × [layers, R, kv_dim] | 128 |
+
+- **Totals.** About 455 MiB on top of the weights: 4.6 GiB for Llama (tied lm_head), 4.1 GiB for TinyLlama. That fits easily in the T4's 15 GiB.
+- **Logits are capped at 256 rows.** all_positions needs T ≤ 256. Generation asks only for the last row, which needs one row.
+- **The RoPE table** is computed once on the host with `cpu::rope_cos_sin(inv_freq, hd, 0, R, …)` and uploaded. Each row depends only on its position (one fp32 multiply, then cos and sin in double), so row p is bit-identical to what the CPU computes per call. A forward at start_pos uses rows start_pos .. start_pos + T − 1.
+- **Host checks first.** These are checked on the host, with the CPU's messages, before anything is copied:
+  - token ids (`check_embed_tokens`, since the kernel trusts them, D22);
+  - start_pos == the cache length;
+  - start_pos + T ≤ max_seq;
+  - T ≥ 1, and T ≤ 256 when all_positions logits are requested.
+- **One stream, no synchronization inside forward.** The default stream orders every kernel and the cache's device-to-device copies. The only synchronizing call is the final copy of the logits to the host (or a trace download).
+- **Tracing** downloads each named buffer after its op. That synchronizes, but it does not change the computation (D10). The names are the CPU's, so `test_forward.compare` works unchanged.
+
+**The accuracy rule for the whole forward pass (set before measuring).** There is no whole-network error bound: an fp32 model of the full network would take hours on Kaggle's CPU, and a bound compounded over 16–22 layers would be vacuous. Instead there are four parts, and all must hold.
+1. **Wiring check, bitwise.** On the paragraph prompt, for both models, every traced op must equal the standalone GPU op run through the bridge on the same traced inputs. Each standalone op is already verified (D22–D25 and 16a/b), so by transitivity the forward pass equals its fp32 model.
+   - The checks: embed (table from model.bin); `layerNN.in` equals the previous layer's out (layer 0: embed); attn_norm; q, k, v; q_rope and k_rope (with the traced cos and sin, which must equal the CPU's `rope_cos_sin` bit for bit); k_cache and v_cache equal k_rope and v; attn_out; o_proj; resid_mid; ffn_norm; gate, up; mlp_act; down; out; final_norm; logits.
+   - Any differing bit fails.
+2. **D13 tolerances against HF, unchanged.**
+   - End to end, every checkpoint of short, paragraph and unicode: err/ref ≤ 1e-4.
+   - Isolated layers (HF's input to each layer, and to the head) on paragraph: ≤ 1e-5.
+3. **Top-1 at every position.** On short, paragraph and unicode for both models, the GPU's argmax equals HF's at every position. This is stricter than the CPU test, which forgives positions where HF's top-2 gap is under 1e-3. Any disagreement fails; the report lists HF's gap there.
+4. **Strict greedy match.** On the D17 cases (Llama: short, paragraph and unicode; TinyLlama: short), 32 tokens of GPU greedy generation must equal HF `generate` token for token, including where it stops. The same holds for `llm_generate --gpu` on Llama short. **Any divergence fails, and we stop to analyze before changing anything.**
+
+**Decode = prefill, bitwise.** On paragraph, prefill T − 4 tokens and then run 4 single-token steps. Each step's logits must equal the same row of the full-prompt run bit for bit, as on the CPU (D13). This should hold by construction:
+- every kernel computes a row without reference to the other rows (matmul: one warp per output; RMSNorm: one block per row; attention: one warp per (row, head), with the key count set by the position; elementwise ops);
+- the RoPE table row depends only on the position.
+
+**GPU against CPU (reported, not gated).** The e2e test saves the GPU's all-positions logits and token ids to `build/reports/gpu_logits/<model>_<prompt>.npz`. On the dev PC, `tools/gpu_cpu_drift.py` runs the CPU model on the same ids and reports max abs error, err/ref and top-1 agreement. There is no CPU forward pass on Kaggle: it would load another 5 GB and take minutes per prompt.
+
+**Tests and run time.**
+- `tests/python/test_gpu_forward.py` (cuda; slow because it uses the real checkpoints).
+  - One module-scoped fixture per model: one model on the GPU at a time.
+  - Every HF run (references and `generate`) and the CLI subprocess happen before the fixture uploads the model.
+  - It reuses the session's `hf_reference` and `converted_model` caches.
+- **Estimated cost on Kaggle** (not measured):
+  - 4 extra HF reference runs and 4 HF `generate` runs, a few minutes;
+  - two uploads of about 5 s each;
+  - the wiring check's bridge copies, about a minute;
+  - 32-token greedy runs, seconds.
+
+  The target is a whole `fast` run under about 20 minutes.
+- **C++ tests** (under memcheck):
+  - the SiLU kernel equals a host copy of the model;
+  - add is bitwise;
+  - a tiny synthetic model's GPU forward equals its own standalone ops, and decode = prefill.
+- **Fast tests:** the SiLU model equals a scalar version with exact rationals, and the bound holds against the CPU op on the CPU test's inputs.
+- **`tools/kaggle/run.sh`,** with LLM_CUDA=1 after pytest, converts Llama 3.2 1B and its tokenizer and runs `llm_generate --gpu` on "The capital of France is", so the generated text appears in the log.
+
+**Not in batch 16:** speed. No timing is recorded until Phase 2's harness exists; the naive kernels are expected to be slow.
