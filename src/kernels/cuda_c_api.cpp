@@ -122,6 +122,20 @@ int llm_cuda_silu_mul(const float* gate, const float* up, int64_t n, float* out)
   });
 }
 
+int llm_cuda_add_inplace(float* x, const float* y, int64_t n) {
+  return guarded([&] {
+    if (!(n >= 0)) throw std::invalid_argument("add_inplace: need n >= 0");
+    if (!((x && y) || n == 0)) throw std::invalid_argument("add_inplace: null pointer");
+    if (n == 0) return;
+    const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(float);
+    llm::DeviceBuffer d_x = to_device(x, bytes);
+    const llm::DeviceBuffer d_y = to_device(y, bytes);
+    llm::cuda::add_inplace(d_x.as<float>(), d_y.as<const float>(), n);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(x, d_x.get(), bytes, cudaMemcpyDeviceToHost));
+  });
+}
+
 int llm_cuda_matmul(const float* x, const float* W, int T, int in, int out, float* y) {
   return guarded([&] {
     llm::cpu::check_matmul(x, W, T, in, out, y);  // host pointers: the CPU op's checks and messages

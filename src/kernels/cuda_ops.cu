@@ -97,6 +97,13 @@ __global__ void silu_mul_kernel(const float* gate, const float* up, int64_t n, f
   }
 }
 
+// Residual add, in place: x[i] = fl(x[i] + y[i]) (D26 16b). One correctly rounded fp32 add,
+// the CPU's add_inplace exactly, so the result is bit-identical to it. One thread per element.
+__global__ void add_inplace_kernel(float* __restrict__ x, const float* __restrict__ y, int64_t n) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = __fadd_rn(x[i], y[i]);
+}
+
 // Matmul: one warp per output y[t, o] (D24). Block (x, y) holds 8 warps, for outputs
 // o = 8 * blockIdx.x + warp of token t = blockIdx.y.
 // 1. Lane j accumulates x[t, k] * W[o, k] for k = j, j+32, j+64, ... in ascending order
@@ -283,6 +290,17 @@ void silu_mul(const float* gate, const float* up, int64_t n, float* out) {
   const int64_t blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
   require(blocks <= 2147483647, "silu_mul: n too large for one launch");  // grid x limit 2^31 - 1
   silu_mul_kernel<<<static_cast<unsigned int>(blocks), kElementwiseThreads>>>(gate, up, n, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_inplace(float* x, const float* y, int64_t n) {
+  require(n >= 0, "add_inplace: need n >= 0");
+  require((x && y) || n == 0, "add_inplace: null pointer");
+  if (n == 0) return;
+  require(x != y, "add_inplace: y must not be x");
+  const int64_t blocks = (n + kElementwiseThreads - 1) / kElementwiseThreads;
+  require(blocks <= 2147483647, "add_inplace: n too large for one launch");
+  add_inplace_kernel<<<static_cast<unsigned int>(blocks), kElementwiseThreads>>>(x, y, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

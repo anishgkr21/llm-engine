@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 /* Bumped whenever a signature or behaviour here changes. */
-#define LLM_CUDA_ABI_VERSION 9
+#define LLM_CUDA_ABI_VERSION 10
 LLM_CUDA_API int llm_cuda_abi_version(void);
 
 LLM_CUDA_API const char* llm_cuda_last_error(void);
@@ -38,6 +38,10 @@ LLM_CUDA_API int llm_cuda_rmsnorm(const float* x, const float* w, int T, int dim
  * writes into that input's device buffer too. */
 /* (ABI 9: exp_rn instead of expf, D26 16a.) */
 LLM_CUDA_API int llm_cuda_silu_mul(const float* gate, const float* up, int64_t n, float* out);
+
+/* Residual add in place (D26 16b): x[i] += y[i] in fp32, n elements. x is updated on the host.
+ * (ABI 10.) */
+LLM_CUDA_API int llm_cuda_add_inplace(float* x, const float* y, int64_t n);
 
 /* y = x * W^T: x [T, in], W [out, in], y [T, out]. The CPU op's argument checks and
  * messages (y must not overlap x), run on the host pointers before anything is copied. */

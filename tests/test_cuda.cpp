@@ -322,6 +322,45 @@ std::vector<float> matmul_model(const std::vector<float>& x, const std::vector<f
   return y;
 }
 
+// llm::cuda::add_inplace is one fp32 add per element: bit-identical to the host's float add
+// (the CPU forward pass's add_inplace), specials and signed zeros included; bad arguments
+// throw. Also runs under compute-sanitizer.
+TEST(cuda_add_inplace_bitwise_and_rejects_bad_arguments) {
+  std::vector<float> x, y;
+  for (int i = 0; i < 1000; ++i) {
+    x.push_back(std::sin(0.37f * static_cast<float>(i)) * 1e3f);
+    y.push_back(std::cos(0.21f * static_cast<float>(i)) * 1e-2f);
+  }
+  for (const float a : {0.0f, -0.0f, 1e-45f, 3e38f, INFINITY, NAN}) {
+    for (const float b : {0.0f, -0.0f, -1e-45f, 3e38f, -INFINITY}) {
+      x.push_back(a);
+      y.push_back(b);
+    }
+  }
+  const int64_t n = static_cast<int64_t>(x.size());
+  try {
+    llm::DeviceBuffer d_x = upload(x), d_y = upload(y);
+    llm::cuda::add_inplace(d_x.as<float>(), d_y.as<const float>(), n);
+    const std::vector<float> got = download<float>(d_x);
+    bool same = true;
+    for (int64_t i = 0; i < n; ++i) {
+      const float want = x[i] + y[i];
+      same = same && ((std::isnan(got[i]) && std::isnan(want)) || std::memcmp(&got[i], &want, sizeof(float)) == 0);
+    }
+    CHECK(same);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "    %s\n", e.what());
+    CHECK(false);
+  }
+  float dummy = 0;
+  int threw = 0;
+  try { llm::cuda::add_inplace(&dummy, &dummy, -1); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::add_inplace(nullptr, &dummy, 4); } catch (const std::invalid_argument&) { ++threw; }
+  try { llm::cuda::add_inplace(&dummy, &dummy, 1); } catch (const std::invalid_argument&) { ++threw; }
+  CHECK(threw == 3);
+  llm::cuda::add_inplace(nullptr, nullptr, 0);  // n == 0: nothing to do, no launch
+}
+
 // llm::cuda::matmul equals the host model bit for bit, and is within the D24 bound of
 // llm::cpu::matmul on every element: gamma_n * sum|x*w| + ulp(y_cpu), n = ceil(in/32) + 5.
 // in = 100 leaves the last 32-lane pass partly used; out = 19 leaves the last block (8

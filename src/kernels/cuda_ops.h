@@ -40,6 +40,11 @@ void rmsnorm(const float* x, const float* w, int T, int dim, float eps, float* o
 // subnormal. out may equal gate or up.
 void silu_mul(const float* gate, const float* up, int64_t n, float* out);
 
+// Residual add, in place: x[i] = x[i] + y[i] in fp32, n elements (D26 16b). One correctly
+// rounded add per element, so bit-identical to the CPU forward pass's add_inplace (and to
+// numpy's float32 add). y must not be x.
+void add_inplace(float* x, const float* y, int64_t n);
+
 // Linear layer without bias, as llm::cpu::matmul, in fp32 (D24):
 //   y[t, o] = sum_k x[t, k] * W[o, k]
 //   x: [T, in]   W: [out, in] (HF layout)   y: [T, out]   (all on the device)

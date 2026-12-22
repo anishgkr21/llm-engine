@@ -40,7 +40,7 @@ def cuda_unavailable(why: str):
     pytest.skip(f"{why} (CUDA build not requested: LLM_CUDA is not 1)")
 
 
-CUDA_ABI_VERSION = 9  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
+CUDA_ABI_VERSION = 10  # must match LLM_CUDA_ABI_VERSION in cuda_c_api.h
 CUDA_LIB_NAMES = ("libllm_cuda_ops.so",)  # Linux only: nvcc does not work with MinGW (D21)
 
 
@@ -64,6 +64,7 @@ class CudaOps:
         lib.llm_cuda_rmsnorm.argtypes = [_F32, _F32, _c_int, _c_int, _c_float, _F32]
         lib.llm_cuda_silu_mul.argtypes = [_F32, _F32, ctypes.c_int64, _F32]
         lib.llm_cuda_matmul.argtypes = [_F32, _F32, _c_int, _c_int, _c_int, _F32]
+        lib.llm_cuda_add_inplace.argtypes = [_F32, _F32, ctypes.c_int64]
         lib.llm_cuda_rope_apply.argtypes = [_F32, _c_int, _c_int, _c_int, _F32, _F32]
         lib.llm_cuda_exp.argtypes = [_F32, ctypes.c_int64, _F32]
         lib.llm_cuda_attention.argtypes = [_F32, _F32, _F32, _c_int, _c_int, _c_int, _c_int, _c_int, _F32]
@@ -115,6 +116,14 @@ class CudaOps:
         if out is None:
             out = np.empty_like(gate)
         self._check(self.lib.llm_cuda_silu_mul(gate, up, gate.size, out))
+        return out
+
+    def add(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
+        """x + y in fp32 by the residual-add kernel (D26 16b), any shape; x is not modified."""
+        out = np.array(x, dtype=np.float32, order="C", copy=True)
+        y = np.ascontiguousarray(y, dtype=np.float32)
+        assert out.shape == y.shape
+        self._check(self.lib.llm_cuda_add_inplace(out, y, out.size))
         return out
 
     def matmul(self, x: np.ndarray, W: np.ndarray) -> np.ndarray:
