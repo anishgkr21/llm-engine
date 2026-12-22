@@ -928,3 +928,34 @@ Approved 2026-12-22. Written before any batch-16 code or measurement.
 - **`tools/kaggle/run.sh`,** with LLM_CUDA=1 after pytest, converts Llama 3.2 1B and its tokenizer and runs `llm_generate --gpu` on "The capital of France is", so the generated text appears in the log.
 
 **Not in batch 16:** speed. No timing is recorded until Phase 2's harness exists; the naive kernels are expected to be slow.
+
+**Implementation (batch 16, after the design above was committed in `3edb528`).** These are separate commits: 16a `c32483f`, 16b `6d0d804`, 16c `d1874a4`, 16d `757fd73`. The CUDA ABI goes from 8 to 12, one step per change.
+- **16a.**
+  - `tools/silu_fp32_model.py`: `model_silu_mul`, `bounds()` (R = 5.9745 u, A = 6.9745 u, exact rationals from E), `in_domain`.
+  - `tests/python/test_silu_model.py` (fast): the model equals a scalar version built on test_exp_model's exact-rational exp_rn; it is within R of exact and within A of the CPU op on 250,000 inputs; the bound values are checked.
+  - `test_cuda_silu_mul.py` now applies rule 1 everywhere and rule 2 in the domain, with a wide case `uniform [-110, 110]`.
+  - The C++ test compares with a host copy (`silu_mul_host`). That copy equals the Python model on 100,000 inputs on the dev PC.
+  - `GPU_MAX_ULP` is removed.
+- **16b.** `llm::cuda::add_inplace` (rejects y == x) and `llm_cuda_add_inplace`. Tested bitwise against the float32 add, every pair of special values included, in both Python and C++.
+- **16c.**
+  - `src/model/gpu_model.{h,cpp}` as designed.
+  - The bridge is `llm_cuda_model_*`. `cops.Model` takes a symbol prefix, so one Python class drives both models (`CudaOps.model`).
+  - `tests/python/test_gpu_forward.py` holds rules 1–3 and decode = prefill. It also runs on the two tiny synthetic checkpoints in the fast suite: wiring, HF end to end, and decode from position 0.
+  - **Change from the plan:** the "C++ test" of a tiny GPU forward pass is the helper program `gpu_forward_check` instead. The C++ tests have no model.bin writer, so `test_gpu_forward.py` runs the helper on `convert.py`'s tiny checkpoints, under compute-sanitizer when run.sh finds it. This is the pattern of `gpu_weights_check` (D22).
+  - `tools/gpu_cpu_drift.py` is the dev-PC replay.
+- **16d.**
+  - `src/model/language_model.h` (`LanguageModel`, and `TraceFn`, which moved there from cpu_model.h).
+  - `generate_greedy` and `generate_sample` take a `LanguageModel&`.
+  - `llm_cuda_model_generate_greedy`.
+  - `llm_generate --gpu`: it prints `device: GPU` or `device: CPU` to stderr, and in a build without CUDA it fails with a clear message.
+  - Rule 4 is in `tests/python/test_gpu_generate.py`, with its own module fixture. That is a second upload per model, but still one model on the GPU at a time. A fast test on a tiny checkpoint checks that GPU greedy is exactly the forward-then-argmax loop, and that a stop id ends it.
+  - `tools/kaggle/gpu_generate_demo.py` is run by run.sh with LLM_CUDA=1. It decides the exit status only if pytest passed.
+- **Checked on the dev PC (no GPU):**
+  - the build, ctest and the fast suite pass;
+  - every new .cu and .cpp type-checks against the CUDA shim;
+  - the new tests' code passed against a stand-in GPU forward pass built from the fp32 models (tiny checkpoints), and a skipped residual add was caught by the wiring check at `resid_mid`;
+  - the CPU `llm_generate` still prints "The capital of France is Paris. It is the most populous city in France and the";
+  - the demo script's flow runs (it stops at the no-CUDA message);
+  - the drift tool reports zero difference when given the CPU's own logits.
+
+  The stand-in's numbers are the models', not the GPU's, and are not recorded. **nvcc has not compiled any of batch 16 yet.**
