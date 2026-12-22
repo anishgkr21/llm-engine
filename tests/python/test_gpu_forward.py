@@ -160,6 +160,7 @@ def test_tiny_decode_equals_prefill_under_compute_sanitizer(cuda_ops, tiny):
         assert r.returncode == 0 and "result: ok" in r.stdout, out
         assert "prefill 8 + 4 decode steps: bit-identical to the full run" in r.stdout, out
         assert "12 single-token steps from position 0: bit-identical to the full run" in r.stdout, out
+        assert "with an event recorder: bit-identical to the full run" in r.stdout, out  # D27
         if sanitizer:
             assert "ERROR SUMMARY: 0 errors" in out, out
     if not sanitizer:

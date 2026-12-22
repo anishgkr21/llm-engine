@@ -24,6 +24,7 @@
 #include "model/weights.h"
 #include "runtime/device_buffer.h"
 #include "runtime/device_kv_cache.h"
+#include "runtime/event_recorder.h"
 
 namespace llm {
 
@@ -45,6 +46,11 @@ class GpuModel : public LanguageModel {
   void forward(const int32_t* tokens, int T, int start_pos, float* logits, bool all_positions,
                const TraceFn& trace = nullptr) override;
 
+  // Per-op timing for the benchmarks (D27): with a recorder attached, forward() records
+  // a start event and one event after each op (run_layer and run_head record nothing).
+  // nullptr detaches. The computation is the same with or without one.
+  void set_recorder(EventRecorder* recorder) { rec_ = recorder; }
+
   // ---- Pieces of forward(), for the isolated-mode tests (D13). Host arrays in and out.
 
   // One decoder layer, in place on host x: [T, dim]. Writes this layer's K/V into the
@@ -59,6 +65,9 @@ class GpuModel : public LanguageModel {
   void layer(int i, float* x, int T, int start_pos, const TraceFn& trace);  // x on the device
   void head(const float* x, int T, float* logits, const TraceFn& trace);    // x on the device
   void emit(const TraceFn& trace, const char* name, const float* device, int rows, int cols);
+  void mark(const char* op, int layer) {
+    if (recording_) rec_->mark(op, layer);
+  }
 
   ModelConfig config_;
   DeviceWeights weights_;
@@ -70,6 +79,8 @@ class GpuModel : public LanguageModel {
   // token ids [R], logits [kMaxLogitRows, vocab].
   DeviceBuffer x_, h_, q_, att_, k_, v_, gate_, up_, cos_, sin_, tokens_, logits_;
   std::vector<float> host_;  // trace downloads
+  EventRecorder* rec_ = nullptr;
+  bool recording_ = false;  // inside forward() with a recorder attached
 };
 
 }  // namespace llm

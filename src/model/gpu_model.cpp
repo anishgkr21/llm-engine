@@ -87,10 +87,14 @@ void GpuModel::forward(const int32_t* tokens, int T, int start_pos, float* logit
               std::to_string(T));
   cpu::check_embed_tokens(tokens, T, c.vocab_size);  // the kernel trusts the ids (D22)
 
+  recording_ = rec_ != nullptr;
+  if (recording_) rec_->begin();
   CUDA_CHECK(cudaMemcpy(tokens_.get(), tokens, static_cast<size_t>(T) * sizeof(int32_t),
                         cudaMemcpyHostToDevice));
+  mark("tokens_h2d", -1);
   float* x = x_.as<float>();
   cuda::embed(w().embed, c.vocab_size, c.dim, tokens_.as<const int32_t>(), T, x);
+  mark("embed", -1);
   emit(trace, "embed", x, T, c.dim);
   if (trace) {
     trace("inv_freq", inv_freq_.data(), 1, c.head_dim / 2);
@@ -103,6 +107,7 @@ void GpuModel::forward(const int32_t* tokens, int T, int start_pos, float* logit
   cache_.advance(T);
 
   if (!logits) {
+    recording_ = false;
     CUDA_CHECK(cudaDeviceSynchronize());  // report errors from the kernels here, not later
     return;
   }
@@ -111,12 +116,14 @@ void GpuModel::forward(const int32_t* tokens, int T, int start_pos, float* logit
   } else {
     head(x + static_cast<size_t>(T - 1) * c.dim, 1, logits, trace);
   }
+  recording_ = false;
 }
 
 void GpuModel::run_layer(int layer_index, float* x, int T, int start_pos, const TraceFn& trace) {
   const ModelConfig& c = config_;
   require(layer_index >= 0 && layer_index < c.n_layers, "layer " + std::to_string(layer_index) + " out of range");
   require(T >= 1 && x, "run_layer needs T >= 1 rows");
+  recording_ = false;
   require(start_pos >= 0 && start_pos + T <= cache_.max_seq(),
           "positions " + std::to_string(start_pos) + ".." + std::to_string(start_pos + T - 1) +
               " exceed max_seq " + std::to_string(cache_.max_seq()));
@@ -129,6 +136,7 @@ void GpuModel::run_head(const float* x, int T, float* logits, const TraceFn& tra
   const ModelConfig& c = config_;
   require(T >= 1 && x && logits, "run_head needs T >= 1 rows and an output");
   require(T <= kMaxLogitRows, "run_head on the GPU needs T <= " + std::to_string(kMaxLogitRows));
+  recording_ = false;
   CUDA_CHECK(cudaMemcpy(x_.get(), x, floats(T, c.dim), cudaMemcpyHostToDevice));
   head(x_.as<const float>(), T, logits, trace);
 }
@@ -138,10 +146,13 @@ void GpuModel::head(const float* x, int T, float* logits, const TraceFn& trace) 
   float* h = h_.as<float>();
   float* out = logits_.as<float>();
   cuda::rmsnorm(x, w().final_norm, T, c.dim, c.norm_eps, h);
+  mark("final_norm", -1);
   emit(trace, "final_norm", h, T, c.dim);
   cuda::matmul(h, w().lm_head, T, c.dim, c.vocab_size, out);
+  mark("lm_head", -1);
   emit(trace, "logits", out, T, c.vocab_size);
   CUDA_CHECK(cudaMemcpy(logits, out, floats(T, c.vocab_size), cudaMemcpyDeviceToHost));
+  mark("logits_d2h", -1);
 }
 
 // One LlamaDecoderLayer, CpuModel::layer op for op (D10). x: [T, dim] on the device.
@@ -165,43 +176,59 @@ void GpuModel::layer(int i, float* x, int T, int start_pos, const TraceFn& trace
 
   // Attention block.
   cuda::rmsnorm(x, L.attn_norm, T, c.dim, c.norm_eps, h);
+  mark("attn_norm", i);
   E("attn_norm", h, T, c.dim);
   cuda::matmul(h, L.wq, T, c.dim, c.q_dim(), q);
+  mark("q", i);
   cuda::matmul(h, L.wk, T, c.dim, c.kv_dim(), k);
+  mark("k", i);
   cuda::matmul(h, L.wv, T, c.dim, c.kv_dim(), v);
+  mark("v", i);
   E("q", q, T, c.q_dim());
   E("k", k, T, c.kv_dim());
   E("v", v, T, c.kv_dim());
   cuda::rope_apply(q, T, c.n_heads, c.head_dim, cos, sin);
+  mark("rope_q", i);
   cuda::rope_apply(k, T, c.n_kv_heads, c.head_dim, cos, sin);
+  mark("rope_k", i);
   E("q_rope", q, T, c.q_dim());
   E("k_rope", k, T, c.kv_dim());
 
   cache_.write(i, start_pos, T, k, v);  // K after RoPE (D14); device-to-device, in stream order
+  mark("kv_write", i);
   const float* k_all = cache_.k(i, 0);
   const float* v_all = cache_.v(i, 0);
   E("k_cache", k_all, start_pos + T, c.kv_dim());
   E("v_cache", v_all, start_pos + T, c.kv_dim());
 
   cuda::attention(q, k_all, v_all, T, start_pos, c.n_heads, c.n_kv_heads, c.head_dim, att);
+  mark("attention", i);
   E("attn_out", att, T, c.q_dim());
   cuda::matmul(att, L.wo, T, c.q_dim(), c.dim, h);
+  mark("o_proj", i);
   E("o_proj", h, T, c.dim);
   cuda::add_inplace(x, h, n_x);
+  mark("add_attn", i);
   E("resid_mid", x, T, c.dim);
 
   // MLP block (SwiGLU).
   cuda::rmsnorm(x, L.ffn_norm, T, c.dim, c.norm_eps, h);
+  mark("ffn_norm", i);
   E("ffn_norm", h, T, c.dim);
   cuda::matmul(h, L.w_gate, T, c.dim, c.hidden_dim, gate);
+  mark("gate", i);
   cuda::matmul(h, L.w_up, T, c.dim, c.hidden_dim, up);
+  mark("up", i);
   E("gate", gate, T, c.hidden_dim);
   E("up", up, T, c.hidden_dim);
   cuda::silu_mul(gate, up, static_cast<int64_t>(T) * c.hidden_dim, gate);
+  mark("silu_mul", i);
   E("mlp_act", gate, T, c.hidden_dim);
   cuda::matmul(gate, L.w_down, T, c.hidden_dim, c.dim, h);
+  mark("down", i);
   E("down", h, T, c.dim);
   cuda::add_inplace(x, h, n_x);
+  mark("add_mlp", i);
   E("out", x, T, c.dim);
 }
 
