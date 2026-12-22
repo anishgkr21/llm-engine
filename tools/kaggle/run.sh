@@ -2,11 +2,14 @@
 # Set up, build and test on Linux, then collect the reports (DESIGN.md D20).
 # Written for a Kaggle notebook; works on any Linux machine with python3, git and g++.
 #
-#   bash tools/kaggle/run.sh [fast|full]      (default: fast)
+#   bash tools/kaggle/run.sh [fast|full|bench]      (default: fast)
 #
 #   fast  C++ tests and `pytest -m "not slow"`; with LLM_CUDA=1, `-m "not slow or cuda"`,
 #         which adds the slow CUDA tests (real-model GPU upload, D22).
 #   full  C++ tests and the whole pytest suite.
+#   bench Phase 2 benchmarks (D27): needs LLM_CUDA=1. C++ tests, then bench/run_bench.py on
+#         Llama 3.2 1B instead of pytest. Raw records go to $LLM_OUT/bench_raw, the
+#         summary to $LLM_OUT/bench_results/<date>_<commit> (commit it as bench/results/...).
 #   Every real checkpoint must download in full mode and whenever LLM_CUDA=1.
 #
 # Environment:
@@ -25,9 +28,12 @@
 set -euo pipefail
 
 MODE="${1:-fast}"
-case "$MODE" in fast|full) ;; *) echo "usage: $0 [fast|full]" >&2; exit 2 ;; esac
+case "$MODE" in fast|full|bench) ;; *) echo "usage: $0 [fast|full|bench]" >&2; exit 2 ;; esac
 LLM_CUDA="${LLM_CUDA:-0}"
 case "$LLM_CUDA" in 0|1) ;; *) echo "error: LLM_CUDA must be 0 or 1, got '$LLM_CUDA'" >&2; exit 2 ;; esac
+if [ "$MODE" = bench ] && [ "$LLM_CUDA" != 1 ]; then
+  echo "error: bench mode measures the GPU engine; set LLM_CUDA=1" >&2; exit 2
+fi
 export LLM_CUDA  # test_cuda_device.py fails instead of skipping when it is 1
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -165,10 +171,31 @@ if [ "$LLM_CUDA" = 1 ] && [ -n "${LLM_SANITIZER:-}" ]; then
 fi
 
 step "Real checkpoints at their pinned revisions"
-if [ "$MODE" = full ] || [ "$LLM_CUDA" = 1 ]; then
+if [ "$MODE" = bench ]; then
+  "$PY" "$REPO/tools/kaggle/download_models.py" --require-all
+elif [ "$MODE" = full ] || [ "$LLM_CUDA" = 1 ]; then
   "$PY" "$REPO/tools/kaggle/download_models.py" --require-all
 else
   "$PY" "$REPO/tools/kaggle/download_models.py"
+fi
+
+if [ "$MODE" = bench ]; then
+  step "Benchmarks (D27): bench/run_bench.py on Llama 3.2 1B"
+  RESULTS="$LLM_OUT/bench_results/$(date -u +%Y-%m-%d)_$(git -C "$REPO" rev-parse --short=7 HEAD)"
+  rm -rf "$LLM_OUT/bench_raw" "$RESULTS"
+  set +e
+  "$PY" "$REPO/bench/run_bench.py" --build "$REPO/build" --repo meta-llama/Llama-3.2-1B \
+    --raw-dir "$LLM_OUT/bench_raw" --summary-dir "$RESULTS"
+  STATUS=$?
+  set -e
+  step "Collect reports into $LLM_OUT"
+  rm -rf "$LLM_OUT/reports"
+  cp -r "$REPO/build/reports" "$LLM_OUT/reports"
+  df -h "$WORK" | tail -1
+  echo "run_bench exit status: $STATUS"
+  echo "summary: $RESULTS"
+  echo "log: $LOG"
+  exit "$STATUS"
 fi
 
 step "pytest ($MODE)"

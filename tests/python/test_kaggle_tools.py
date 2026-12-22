@@ -61,3 +61,16 @@ def test_run_script_cuda_without_nvcc_fails_before_setup(tmp_path):
     assert r.returncode == 1, out
     assert "is not an executable file" in out
     assert not (tmp_path / "work" / "venv").exists()
+
+
+def test_run_script_bench_mode_needs_cuda(tmp_path):
+    # bench measures the GPU engine (D27): without LLM_CUDA=1 it stops before any setup.
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("no bash on PATH")
+    env = {**os.environ, "LLM_WORK": (tmp_path / "work").as_posix(), "LLM_OUT": (tmp_path / "out").as_posix(),
+           "LLM_CUDA": "0"}
+    r = subprocess.run([bash, str(TOOLS / "run.sh"), "bench"], capture_output=True, text=True, env=env, timeout=120)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "set LLM_CUDA=1" in r.stderr
+    assert not (tmp_path / "work" / "venv").exists()

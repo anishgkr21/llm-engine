@@ -1036,6 +1036,14 @@ Approved 2026-12-22, before any benchmark code. Llama 3.2 1B in fp32 on one Kagg
   - fast, no GPU: the summary arithmetic (median of medians, CV, bandwidth, the clock flag) on synthetic records, and compulsory bytes against a hand count for a tiny config;
   - cuda: `llm_bench` in every mode on a tiny checkpoint produces well-formed records; the breakdown's gaps sum to the step time; logits with a recorder equal logits without, bit for bit.
 
+**17a implementation notes** (where the code adds to or tightens the plan above):
+- `llm_bench` has a fifth mode, `profile`: one decode step at `--context` between `cudaProfilerStart/Stop`, the target that nsys and ncu attach to.
+- `run_bench.py` repeats decode at the first context after everything else (`decode_again`), so the summary shows whether the session drifted. It deletes its JSONL first, so one raw directory always holds one run. It deletes a model it converted, and never a `--model-bin` it was given.
+- Compulsory bytes for a decode measurement are the mean over its steps: steps at positions L … L+S−1 read L + (S+1)/2 cached positions on average.
+- A throttle-reasons mask of 0 is not listed as a reason.
+- The breakdown test's bound: the recorder's gaps run from its first event to its last, both inside the step's own event pair. So their sum is at most the step time, and must be at least half of it on the tiny checkpoint, where the host gaps before the first event and after the last weigh most.
+- `run.sh bench` refuses to start without `LLM_CUDA=1` (exit 2, before any setup). With a sanitizer present, it also runs the CUDA tests under memcheck, as the test modes do.
+
 **17b (later):**
 - the baselines on the same T4: our CPU engine (decode at L = 128 and 512, TTFT at T = 16 and 128), HF in fp32 with `sdpa` in a second pinned venv with CUDA torch (falling back to Kaggle's preinstalled torch, version recorded, if the install is too slow), and llama.cpp with an F32 GGUF;
 - the plots;
