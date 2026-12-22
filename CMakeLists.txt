@@ -127,6 +127,7 @@ if(LLM_CUDA)
     src/runtime/device_kv_cache.cpp  # KV cache in GPU memory (D25)
     src/model/gpu_model.cpp        # the GPU forward pass (D26)
     src/runtime/event_recorder.cpp # per-op timing for the benchmarks (D27)
+    src/kernels/bench_kernels.cu   # the bandwidth-ceiling kernel (D27)
   )
   target_include_directories(llm_cuda PUBLIC src)
   target_link_libraries(llm_cuda PUBLIC llm_core CUDA::cudart)
@@ -142,6 +143,10 @@ if(LLM_CUDA)
   # llm_generate --gpu (D26 16d).
   target_link_libraries(llm_generate PRIVATE llm_cuda)
   target_compile_definitions(llm_generate PRIVATE LLM_HAVE_CUDA)
+
+  # Benchmarks of the GPU engine (D27), driven by bench/run_bench.py.
+  add_executable(llm_bench src/cli/bench.cpp)
+  target_link_libraries(llm_bench PRIVATE llm_cuda)
 
   add_executable(llm_device_info src/cli/device_info.cpp)
   target_link_libraries(llm_device_info PRIVATE llm_cuda)
