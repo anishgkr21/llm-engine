@@ -87,6 +87,13 @@ if(MINGW)
   target_link_options(llm_generate PRIVATE -static)
 endif()
 
+# Benchmarks (D27, D28), driven by bench/run_bench.py. Without CUDA: the CPU engine only.
+add_executable(llm_bench src/cli/bench.cpp)
+target_link_libraries(llm_bench PRIVATE llm_core)
+if(MINGW)
+  target_link_options(llm_bench PRIVATE -static)
+endif()
+
 # Test helper driven by tests/python/test_loader.py.
 add_executable(dump_weights tests/dump_weights.cpp)
 target_link_libraries(dump_weights PRIVATE llm_core)
@@ -144,9 +151,9 @@ if(LLM_CUDA)
   target_link_libraries(llm_generate PRIVATE llm_cuda)
   target_compile_definitions(llm_generate PRIVATE LLM_HAVE_CUDA)
 
-  # Benchmarks of the GPU engine (D27), driven by bench/run_bench.py.
-  add_executable(llm_bench src/cli/bench.cpp)
+  # llm_bench with the GPU backend too (D27, D28).
   target_link_libraries(llm_bench PRIVATE llm_cuda)
+  target_compile_definitions(llm_bench PRIVATE LLM_HAVE_CUDA)
 
   add_executable(llm_device_info src/cli/device_info.cpp)
   target_link_libraries(llm_device_info PRIVATE llm_cuda)

@@ -7,6 +7,7 @@ check any speed.
 from __future__ import annotations
 
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import convert
-from cops import cuda_exe
+from cops import BUILD, Model, cuda_exe
 from helpers import make_checkpoint
 
 REPO = Path(__file__).resolve().parents[2]
@@ -145,10 +146,85 @@ def tiny_bin(tmp_path_factory):
     return out
 
 
-def llm_bench(*args) -> subprocess.CompletedProcess:
-    r = subprocess.run([str(cuda_exe("llm_bench")), *map(str, args)], capture_output=True, text=True, timeout=600)
+def llm_bench(*args, env=None) -> subprocess.CompletedProcess:
+    r = subprocess.run([str(gpu_bench_exe()), *map(str, args)], capture_output=True, text=True, timeout=600,
+                       env=env)
     assert r.returncode == 0, r.stdout + r.stderr
     return r
+
+
+def gpu_bench_exe() -> Path:
+    """llm_bench of a CUDA build: llm_device_info is built only with CUDA, so its absence
+    skips (or, with LLM_CUDA=1, fails) the GPU tests even though llm_bench exists."""
+    cuda_exe("llm_device_info")
+    return cuda_exe("llm_bench")
+
+
+def bench_exe() -> Path:
+    """llm_bench is built without CUDA too (the CPU backend only, D28)."""
+    for n in ("llm_bench.exe", "llm_bench"):
+        if (BUILD / n).is_file():
+            return BUILD / n
+    pytest.skip(f"llm_bench is not built in {BUILD}")
+
+
+def run_cpu_bench(*args, threads: int = 2):
+    env = {**os.environ, "OMP_NUM_THREADS": str(threads)}
+    return subprocess.run([str(bench_exe()), *map(str, args), "--backend", "cpu"], capture_output=True, text=True,
+                          timeout=600, env=env)
+
+
+def prompt_ids(T: int, vocab: int) -> list[int]:
+    return [(7919 * t + 17) % vocab for t in range(T)]
+
+
+# ---------------------------------------------------------------- the CPU backend (fast)
+
+def test_cpu_backend_decode_and_prefill_records(tiny_bin, tmp_path, ops):
+    out = tmp_path / "c.jsonl"
+    r = run_cpu_bench("decode", "--model", tiny_bin, "--contexts", "4,16", "--steps", 3, "--reps", 2, "--warmup", 1,
+                      "--out", out, threads=2)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = run_cpu_bench("prefill", "--model", tiny_bin, "--lengths", "1,5", "--reps", 2, "--out", out, threads=2)
+    assert r.returncode == 0, r.stdout + r.stderr
+    d4, d16, p1, p5 = records(out)
+    for d, ctx in ((d4, 4), (d16, 16)):
+        assert (d["mode"], d["backend"], d["context"], d["reps"], d["budget_hit"]) == ("decode", "cpu", ctx, 2, False)
+        assert "gpu_ms" not in d and [len(w) for w in d["wall_ms"]] == [3, 3]
+        assert all(t >= 0 for rep in d["wall_ms"] for t in rep)  # MinGW's clock can read 0 on this tiny model
+        assert len(d["windows"]) == 2 and all(a <= b for a, b in d["windows"])
+        assert d["windows"][0][1] <= d["windows"][1][0]
+        # The threads the run used (D28): OMP_NUM_THREADS and the OpenMP runtime agree.
+        assert d["host"]["omp_num_threads_env"] == "2" and d["host"]["omp_max_threads"] in (1, 2)
+        assert d["host"]["logical_cpus"] >= 1
+        # The ids are the greedy continuation of the prompt: the prefill's token, then each step's.
+        # The first repetition decodes from the restored cache, so this also checks the restore.
+        assert d["model"]["max_seq"] == 16 + 3
+        with Model(ops, tiny_bin, max_seq=64) as m:
+            want, _, _ = m.generate_greedy(prompt_ids(ctx, m.config.vocab_size), 4)
+        assert d["tokens"] == want
+    assert (p1["length"], p5["length"], p5["reps"], len(p5["windows"])) == (1, 5, 2, 2)
+    assert "gpu_ms" not in p5 and len(p5["wall_ms"]) == 2
+
+
+def test_cpu_backend_time_budget(tiny_bin, tmp_path):
+    # A budget spent at once: every configuration is either cut (at least one repetition
+    # kept, budget_hit set) or skipped, and the later ones are skipped.
+    out = tmp_path / "b.jsonl"
+    r = run_cpu_bench("decode", "--model", tiny_bin, "--contexts", "4,8,16,20", "--steps", 3, "--reps", 50,
+                      "--budget-s", "0.000001", "--out", out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    recs = records(out)
+    assert [x["context"] for x in recs] == [4, 8, 16, 20]
+    assert recs[-1].get("skipped") == "time budget"
+    for x in recs:
+        assert x.get("skipped") == "time budget" or (x["budget_hit"] and 1 <= x["reps"] < 50)
+
+
+def test_cpu_backend_refuses_gpu_only_modes(tiny_bin, tmp_path):
+    for mode in ("breakdown", "profile", "heat"):
+        r = run_cpu_bench(mode, "--model", tiny_bin, "--out", tmp_path / "x.jsonl")
+        assert r.returncode == 2 and "needs --backend gpu" in r.stderr
 
 
 def records(path: Path) -> list[dict]:
@@ -178,6 +254,31 @@ def test_llm_bench_modes_write_well_formed_records(tiny_bin, tmp_path):
     assert d4["device"]["peak_bandwidth_gbs"] > 0
     assert (p1["length"], p5["length"], len(p5["gpu_ms"])) == (1, 5, 2)
     assert prof == {**prof, "mode": "profile", "context": 4}
+    assert d4["backend"] == "gpu" and len(d4["windows"]) == 2 and len(d4["tokens"]) == 3 + 1
+    assert len(bw["windows"]) == 1 and bw["windows"][0][0] < bw["windows"][0][1]
+    assert len(p5["windows"]) == 2
+
+
+@pytest.mark.cuda
+def test_llm_bench_heat_stops_at_its_limit(tiny_bin, tmp_path):
+    out = tmp_path / "h.jsonl"
+    llm_bench("heat", "--model", tiny_bin, "--seconds", 2, "--out", out)
+    (rec,) = records(out)
+    assert rec["mode"] == "heat" and rec["steps"] > 0
+    (a, b), = rec["windows"]
+    assert 1.9 <= b - a <= 10
+
+
+@pytest.mark.cuda
+def test_gpu_and_cpu_backends_give_the_same_ids(tiny_bin, tmp_path):
+    # The same greedy continuation from both backends (tiny model, fp32; D26's top-1 rule).
+    out = tmp_path / "g.jsonl"
+    llm_bench("decode", "--model", tiny_bin, "--contexts", "4,16", "--steps", 3, "--reps", 1, "--warmup", 0,
+              "--out", out)
+    llm_bench("decode", "--backend", "cpu", "--model", tiny_bin, "--contexts", "4,16", "--steps", 3, "--reps", 1,
+              "--warmup", 0, "--out", out)
+    g4, g16, c4, c16 = records(out)
+    assert g4["tokens"] == c4["tokens"] and g16["tokens"] == c16["tokens"]
 
 
 @pytest.mark.cuda
@@ -202,7 +303,7 @@ def test_llm_bench_breakdown_ops_add_up_to_the_step(tiny_bin, tmp_path):
 @pytest.mark.cuda
 def test_run_bench_end_to_end(tiny_bin, tmp_path):
     raw, summary = tmp_path / "raw", tmp_path / "summary"
-    r = subprocess.run([sys.executable, str(REPO / "bench" / "run_bench.py"), "--build", str(cuda_exe("llm_bench").parent),
+    r = subprocess.run([sys.executable, str(REPO / "bench" / "run_bench.py"), "--build", str(gpu_bench_exe().parent),
                         "--model-bin", str(tiny_bin), "--raw-dir", str(raw), "--summary-dir", str(summary),
                         "--contexts", "4,16", "--breakdown-contexts", "4", "--lengths", "1,5", "--steps", "3",
                         "--breakdown-steps", "2", "--reps", "2", "--warmup", "1", "--mib", "8", "--bandwidth-reps", "2",
