@@ -6,6 +6,7 @@ check any speed.
 
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import statistics
@@ -21,6 +22,7 @@ from helpers import make_checkpoint
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "bench"))
+import clocks  # noqa: E402
 import run_bench as rb  # noqa: E402
 
 LLAMA_MODEL = {"weight_bytes": 4_943_265_792, "kv_bytes_per_position": 65_536}
@@ -52,15 +54,22 @@ def test_compulsory_bytes_hand_count():
 
 
 def test_decode_row_bandwidth_and_tokens_per_second():
-    rec = {"context": 128, "steps": 1, "reps": 2, "model": LLAMA_MODEL, "device": DEVICE,
-           "gpu_ms": [[20.0], [22.0]], "wall_ms": [[25.0], [25.0]]}
-    r = rb.decode_row(rec, read_ceiling_gbs=250.0)
+    rec = {"context": 128, "steps": 1, "reps": 2, "gpu_ms": [[20.0], [22.0]], "wall_ms": [[25.0], [25.0]],
+           "windows": [[0, 1], [1, 2]], "tokens": [1, 2]}
+    r = rb.decode_row(rec, LLAMA_MODEL, 320.064, 250.0, "ours")
     b = 4_943_265_792 + 65_536 * 129
     assert r["compulsory_gb"] == pytest.approx(b / 1e9)
-    assert r["achieved_gbs"] == pytest.approx(b / 21.0e-3 / 1e9)  # median of 20 and 22
+    assert r["achieved_gbs_gpu"] == pytest.approx(b / 21.0e-3 / 1e9)  # median of 20 and 22
+    assert r["achieved_gbs_wall"] == pytest.approx(b / 25.0e-3 / 1e9)
     assert r["tokens_per_s"] == pytest.approx(40.0)
-    assert r["pct_of_peak"] == pytest.approx(100 * r["achieved_gbs"] / 320.064)
-    assert r["pct_of_read_ceiling"] == pytest.approx(100 * r["achieved_gbs"] / 250.0)
+    assert r["pct_of_peak"] == pytest.approx(100 * r["achieved_gbs_gpu"] / 320.064)
+    assert r["pct_of_read_ceiling"] == pytest.approx(100 * r["achieved_gbs_gpu"] / 250.0)
+    # Without GPU time (llama.cpp, the CPU), the percentages use wall time.
+    r = rb.decode_row({**rec, "gpu_ms": None}, LLAMA_MODEL, 320.064, None, "llamacpp")
+    assert r["gpu_ms"] is None and r["pct_of_peak"] == pytest.approx(100 * r["achieved_gbs_wall"] / 320.064)
+    assert r["pct_of_read_ceiling"] is None
+    assert rb.decode_row({"context": 512, "skipped": "time budget"}, LLAMA_MODEL, None, None, "cpu") == {
+        "system": "cpu", "context": 512, "skipped": "time budget"}
 
 
 def test_bandwidth_row_counts_a_copy_as_read_plus_write():
@@ -81,21 +90,10 @@ def test_breakdown_sums_layers_and_ranks_ops():
     assert b["sum_of_op_medians_ms"] == pytest.approx(2.61)
 
 
-def smi_row(util, sm, throttle="0x0000000000000000"):
-    return f"2026/12/22 10:00:00.000, {util}, {sm}, 5000, 60, 50.0, {throttle}"
-
-
-def test_clock_flag_uses_busy_samples_only():
-    idle = [smi_row(0, 300)] * 5  # idle samples at a low clock must not raise the flag
-    steady = rb.parse_smi_csv("\n".join(idle + [smi_row(100, 1590)] * 10))
-    s = rb.clock_summary(steady)
-    assert s["busy_samples"] == 10 and not s["flagged"] and s["sm_median_mhz"] == 1590
-    dropped = rb.parse_smi_csv("\n".join([smi_row(100, 1590)] * 10 + [smi_row(100, 1400, "0x20")]))
-    s = rb.clock_summary(dropped)
-    assert s["flagged"] and s["sm_min_mhz"] == 1400 and s["throttle_reasons"] == ["0x20"]
-    s = rb.clock_summary(rb.parse_smi_csv("\n".join([smi_row(100, 1590)] * 10 + [smi_row(100, 1440)])))
-    assert not s["flagged"]  # 1440 >= 0.9 x 1590: within the 10% D27 allows
-    assert rb.clock_summary(rb.parse_smi_csv("[Not Supported], [N/A]"))["busy_samples"] == 0
+def test_first_difference():
+    assert rb.first_difference([1, 2, 3], [1, 2, 3]) is None
+    assert rb.first_difference([1, 2, 3], [1, 5, 3]) == 1
+    assert rb.first_difference(None, [1]) is None
 
 
 def test_parse_ncu_csv_counts_launches_and_bytes():
@@ -116,24 +114,129 @@ def test_parse_ncu_csv_counts_launches_and_bytes():
     assert rb.parse_ncu_csv("==ERROR== ERR_NVGPUCTRPERM") == {}
 
 
+# ---------------------------------------------------------------- clocks (fast)
+
+T0 = 1_798_000_000.0  # an epoch second; samples below are placed relative to it
+
+
+def stamp(t: float) -> str:
+    """nvidia-smi's local-time timestamp for epoch second t."""
+    d = datetime.datetime.fromtimestamp(t)
+    return d.strftime("%Y/%m/%d %H:%M:%S.") + f"{d.microsecond // 1000:03d}"
+
+
+def smi_line(t, sm, util=100, gpu=0, power=68.0, throttle="0x0000000000000004"):
+    return f"{gpu}, {stamp(t)}, {util}, {sm}, 5000, 70, {power}, {throttle}"
+
+
+def samples(lines):
+    return clocks.parse_csv("\n".join(lines))
+
+
+def test_parse_csv_reads_index_and_local_timestamps():
+    (s,) = samples([smi_line(T0 + 1.25, 1185, gpu=1)])
+    assert s["gpu"] == 1 and s["t"] == pytest.approx(T0 + 1.25, abs=1e-3) and s["sm"] == 1185
+    assert samples(["[Not Supported], x", "0, not a time, 1, 2, 3, 4, 5, 0x0"]) == []
+
+
+def test_window_stats_use_busy_samples_of_gpu0_inside_padded_windows():
+    lines = [smi_line(T0 + 0.05, 1590, util=0),          # idle: not busy
+             smi_line(T0 + 0.5, 1200), smi_line(T0 + 1.08, 1170, power=70.0),  # inside (1.08: in the 0.1 s pad)
+             smi_line(T0 + 0.6, 900, gpu=1),               # the other GPU
+             smi_line(T0 + 3.0, 800)]                      # outside
+    st = clocks.window_stats(samples(lines), [[T0 + 0.1, T0 + 1.0]])
+    assert st["busy_samples"] == 2 and st["sm_median_mhz"] == 1185 and st["power_mean_w"] == pytest.approx(69.0)
+    assert st["throttle_reasons"] == ["0x0000000000000004"]
+    assert clocks.window_stats(samples(lines), [[T0 + 10, T0 + 11]]) == {"busy_samples": 0}
+
+
+def test_flag_against_the_steady_state_not_dips():
+    s = samples([smi_line(T0 + i * 0.2, 800 if i == 3 else 1185) for i in range(50)])  # one dip
+    steady = clocks.steady_state_mhz(s, [[T0, T0 + 10]])
+    assert steady == 1185
+    row = clocks.window_stats(s, [[T0, T0 + 2]])
+    assert not clocks.flagged(row, steady)  # the dip moves the median not at all
+    boost = clocks.window_stats(samples([smi_line(T0 + i * 0.2, 1365) for i in range(10)]), [[T0, T0 + 2]])
+    assert clocks.flagged(boost, steady)  # 1365 is 15% above 1185
+    assert not clocks.flagged({"busy_samples": 0}, steady)
+
+
+def test_joules_is_mean_power_times_time():
+    assert clocks.joules({"busy_samples": 3, "power_mean_w": 68.0}, 0.022) == pytest.approx(1.496)
+    assert clocks.joules({"busy_samples": 0}, 1.0) is None
+
+
+def test_is_steady_compares_the_last_two_10s_windows():
+    rising = samples([smi_line(T0 + i * 0.2, 1590 - 3 * i) for i in range(100)])  # still falling
+    assert clocks.is_steady(rising)[0] is False
+    flat = samples([smi_line(T0 + i * 0.2, 1185 if i % 2 else 1170) for i in range(100)])
+    ok, last, prev = clocks.is_steady(flat)
+    assert ok and abs(last - prev) <= 15
+    assert clocks.is_steady(flat[:20])[0] is False  # not two full windows yet
+
+
+# ---------------------------------------------------------------- the summary (fast)
+
+def synthetic_session():
+    """Records of every phase run_bench makes, and samples that put each row at a known clock."""
+    win = lambda a: [[T0 + a, T0 + a + 1]]  # noqa: E731
+    model, dev = {**LLAMA_MODEL, "file_data_bytes": 4_943_265_792}, {**DEVICE, "name": "Tesla T4"}
+    common = {"model": model, "device": dev, "device_footprint_bytes": 5.4e9}
+    bw = lambda a: {"bytes": 2**30, "reps": 2, "device": dev, "read_ms": [4.0, 4.0], "copy_ms": [9.0, 9.0],  # noqa: E731
+                    "windows": win(a)}
+    dec = lambda ctx, ms, a, toks: {"context": ctx, "steps": 2, "reps": 1, **common, "gpu_ms": [[ms, ms]],  # noqa: E731
+                                    "wall_ms": [[ms + 0.5, ms + 0.5]], "windows": win(a), "tokens": toks}
+    step = {"q": [1.0, 16], "down": [4.0, 16]}
+    recs = [{**bw(0), "phase": "bandwidth_start"},
+            {**dec(128, 21.9, 10, [5, 6, 7]), "phase": "ours_decode"},
+            {"length": 16, "reps": 1, **common, "gpu_ms": [230.0], "wall_ms": [231.0], "windows": win(20),
+             "phase": "ours_prefill"},
+            {**dec(128, 22.2, 30, None), "ops": [[step, step]], "phase": "ours_breakdown"},
+            {**dec(128, 22.0, 40, [5, 6, 7]), "phase": "ours_control"},
+            {**bw(50), "phase": "bandwidth_end"},
+            {"context": 128, "steps": 2, "reps": 1, "reps_requested": 5, "budget_hit": True, "model": model,
+             "host": {"omp_max_threads": 4, "logical_cpus": 4, "omp_num_threads_env": "4"},
+             "wall_ms": [[900.0, 910.0]], "windows": win(60), "tokens": [5, 6, 7], "phase": "cpu_decode"},
+            {"context": 512, "skipped": "time budget", "phase": "cpu_decode"},
+            {"length": 16, "skipped": "time budget", "phase": "cpu_prefill"}]
+    lines = [smi_line(T0 + a + 0.5, 1365 if a == 10 else 1185) for a in (0, 10, 20, 30, 40, 50) for _ in range(3)]
+    lines += [smi_line(T0 + 60.5, 300, util=0)]
+    return recs, samples(lines)
+
+
+def test_build_summary_clocks_flags_drift_and_cpu_rows():
+    recs, smp = synthetic_session()
+    S = rb.build_summary(recs, smp, {"commit": "c", "date": "d", "model": "m", "gpu": {},
+                                     "conditions": {"env": {"CUDA_VISIBLE_DEVICES": "0"}, "preheats": {}}})
+    assert S["conditions"]["steady_state_sm_mhz"] == 1185 and S["conditions"]["gpu1_busy_samples_during_gpu_rows"] == 0
+    ours, control = S["decode"]
+    assert (ours["system"], control["system"]) == ("ours", "ours-control")
+    assert ours["flagged"] and not control["flagged"]  # ours ran at 1365 MHz: 15% from the steady state
+    assert ours["j_per_token"] == pytest.approx(68.0 * 22.4e-3)
+    assert S["drift"] == [{"context": 128, "first_gpu_ms": 21.9, "control_gpu_ms": 22.0,
+                           "change_pct": pytest.approx(100 * (22.0 / 21.9 - 1))}]
+    assert S["breakdown"][0]["no_recorder_step_gpu_ms"] == 21.9
+    assert S["bandwidth"]["start"]["clock"]["busy_samples"] == 3
+    cpu, skipped = S["cpu_decode"]
+    assert cpu["budget_hit"] and cpu["reps"] == 1 and cpu["reps_requested"] == 5 and "clock" not in cpu
+    assert skipped == {"system": "cpu", "context": 512, "skipped": "time budget"}
+    assert S["meta"]["cpu_host"]["omp_max_threads"] == 4
+    json.dumps(S)  # summary.json must serialize
+
+
 def test_summary_md_renders_every_table():
-    S = {"meta": {"model": "m", "gpu": {"name": "Tesla T4"}, "device": DEVICE, "commit": "abc", "date": "2026-12-22",
-                  "peak_gbs": 320.064, "nvcc": "13.0", "weight_bytes": 4_943_265_792, "file_data_bytes": 4_943_000_000,
-                  "kv_bytes_per_position": 65_536, "footprint_mib": 5000.0, "profile_compulsory_gb": 4.95},
-         "bandwidth": rb.bandwidth_row({"bytes": 2**30, "reps": 1, "device": DEVICE, "read_ms": [4.0],
-                                        "copy_ms": [10.0]}),
-         "decode": [rb.decode_row({"context": 128, "steps": 1, "reps": 1, "model": LLAMA_MODEL, "device": DEVICE,
-                                   "gpu_ms": [[20.0]], "wall_ms": [[25.0]]}, 250.0)],
-         "prefill": [rb.prefill_row({"length": 16, "reps": 1, "gpu_ms": [300.0], "wall_ms": [310.0]})],
-         "breakdown": [{**rb.breakdown_rows({"context": 128, "steps": 1, "reps": 1, "gpu_ms": [[3.0]],
-                                             "wall_ms": [[3.1]], "ops": [[{"q": [0.5, 16]}]]}),
-                        "no_recorder_step_gpu_ms": 2.9}],
-         "profilers": {"nsys": {"status": "not found"}, "ncu": {"status": "blocked"}},
-         "clocks": [{"call": "decode", "seconds": 1.0, "busy_samples": 0, "note": "no busy samples"}]}
+    recs, smp = synthetic_session()
+    S = rb.build_summary(recs, smp, {"commit": "c", "date": "d", "model": "m", "gpu": {"name": "Tesla T4"},
+                                     "conditions": {"env": {}, "preheats": {"ours": {"status": "steady", "seconds": 95.0,
+                                                    "sm_last_10s_mhz": 1185, "sm_prev_10s_mhz": 1180}}},
+                                     "profilers": {"nsys": {"status": "ok"}, "ncu": {"status": "blocked"}}})
     md = rb.summary_md(S)
-    for heading in ("Bandwidth ceiling", "Decode", "Time to first token", "Per-op breakdown", "Cross-checks", "Clocks"):
-        assert f"## {heading}" in md
-    assert "| 128 | 20.00 (20.00–20.00) | 25.00 (25.00–25.00) | 40.00 |" in md
+    for heading in ("Measurement conditions", "Bandwidth ceiling", "Decode on the GPU", "Time to first token",
+                    "Our CPU engine", "Per-op breakdown", "Cross-checks"):
+        assert f"## {heading}" in md, heading
+    assert "**FLAGGED**" in md and "pre-heat before ours: steady after 95.0 s" in md
+    assert "| decode L = 512 | skipped: time budget |" in md and "1 of 5 (time budget)" in md
+    assert "L = 128: 21.90 → 22.00 (+0.46%)" in md
 
 
 # ---------------------------------------------------------------- llm_bench on the GPU (cuda)
@@ -306,15 +409,23 @@ def test_run_bench_end_to_end(tiny_bin, tmp_path):
     r = subprocess.run([sys.executable, str(REPO / "bench" / "run_bench.py"), "--build", str(gpu_bench_exe().parent),
                         "--model-bin", str(tiny_bin), "--raw-dir", str(raw), "--summary-dir", str(summary),
                         "--contexts", "4,16", "--breakdown-contexts", "4", "--lengths", "1,5", "--steps", "3",
-                        "--breakdown-steps", "2", "--reps", "2", "--warmup", "1", "--mib", "8", "--bandwidth-reps", "2",
-                        "--profile-context", "4"], capture_output=True, text=True, timeout=900)
+                        "--breakdown-steps", "2", "--reps", "2", "--warmup", "1", "--mib", "8", "--bandwidth-reps", "20",
+                        "--profile-context", "4", "--preheat-min-s", "4", "--preheat-max-s", "8",
+                        "--cpu-contexts", "4", "--cpu-lengths", "3"], capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stdout + r.stderr
     S = json.loads((summary / "summary.json").read_text())
-    assert [d["context"] for d in S["decode"]] == [4, 16] and S["decode_again"]["context"] == 4
-    assert [p["length"] for p in S["prefill"]] == [1, 5]
+    assert [(d["system"], d["context"]) for d in S["decode"]] == [("ours", 4), ("ours", 16), ("ours-control", 4),
+                                                                  ("ours-control", 16)]
+    assert [p["length"] for p in S["prefill"]] == [1, 5] and set(S["bandwidth"]) == {"start", "end"}
     assert S["breakdown"][0]["no_recorder_step_gpu_ms"] == S["decode"][0]["gpu_ms"]["median"]
-    assert [c["call"] for c in S["clocks"]] == ["bandwidth", "decode", "prefill", "breakdown", "decode_again"]
+    assert [d["context"] for d in S["drift"]] == [4, 16]
+    assert set(S["conditions"]["preheats"]) == {"ours", "the control"}
+    assert S["conditions"]["env"] == {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "0"} or \
+        S["conditions"]["env"]["CUDA_VISIBLE_DEVICES"] is not None
+    assert [c["context"] for c in S["cpu_decode"]] == [4] and [c["length"] for c in S["cpu_prefill"]] == [3]
+    assert S["meta"]["cpu_host"]["omp_max_threads"] >= 1
     assert set(S["profilers"]) == {"nsys", "ncu"}  # each ran, failed or was not found: logged either way
+    assert (raw / "smi.csv").is_file() and (raw / "records.jsonl").is_file()
     md = (summary / "summary.md").read_text(encoding="utf-8")
-    assert "## Decode" in md and "Drift check" in md
+    assert "## Decode on the GPU" in md and "Control at the end" in md
     assert tiny_bin.is_file()  # a model passed in is never deleted

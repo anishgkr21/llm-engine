@@ -1,21 +1,26 @@
-"""Phase 2 benchmarks of the GPU engine (DESIGN.md D27): runs llm_bench, samples the GPU's
-clocks, runs the nsys/ncu cross-checks when they exist, and writes the summary tables.
+"""Phase 2 benchmarks (DESIGN.md D27, D28): our GPU engine, its control run, the bandwidth
+ceiling and our CPU engine, measured in one session at a steady GPU clock, with every row's
+clocks, power and energy taken from the nvidia-smi samples inside its timed windows.
 
   python bench/run_bench.py --repo meta-llama/Llama-3.2-1B --raw-dir OUT/bench_raw
                             [--summary-dir bench/results/<date>_<commit>] [--build build]
   (one command line)
 
+Order (D28): pre-heat, bandwidth, ours (decode, prefill, breakdown), pre-heat, ours again
+(decode at every context: the control), bandwidth again, the CPU engine, then nsys/ncu.
+Every GPU program runs with CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=0.
+
 Outputs:
-  raw-dir/      llm_bench JSON lines (every raw timing), nvidia-smi samples per call (CSV),
-                nsys/ncu reports, run_bench.log. Kept with the run (kaggle_runs/), not committed.
+  raw-dir/      every program's JSON lines (all raw timings), smi.csv (nvidia-smi every 200 ms,
+                all GPUs, the whole session), nsys/ncu reports, run_bench.log. Kept with the run
+                (kaggle_runs/), not committed.
   summary-dir/  summary.json and summary.md: the tables docs/RESULTS.md quotes. Committed.
 
-Method (D27): decode at each context L is `steps` greedy steps after an untimed prefill,
-R repetitions; per repetition the median step, then the median of those medians, min-max
-and the coefficient of variation. Tokens/s = 1000 / median wall ms per step. Achieved
-bandwidth = compulsory bytes / median GPU time. A call is flagged when the SM clock's
-minimum over busy samples (utilization >= 50%) is below 0.9 x its median.
-Statistics come only from the records; nothing here is estimated.
+Statistics (D27): per repetition the median step, then the median of those medians, min-max
+and the coefficient of variation. Tokens/s = 1000 / median wall ms per token. Achieved
+bandwidth = compulsory bytes / median time per token, from GPU time where the system has it
+and from wall time for every system. Nothing here is estimated: every number comes from
+the records and the samples.
 """
 
 from __future__ import annotations
@@ -34,12 +39,12 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(REPO / "tools"), str(REPO / "tests" / "python")]
+sys.path[:0] = [str(REPO / "bench"), str(REPO / "tools"), str(REPO / "tests" / "python")]
+import clocks  # noqa: E402
 
-SMI_FIELDS = ("timestamp,utilization.gpu,clocks.sm,clocks.mem,temperature.gpu,power.draw,"
-              "clocks_throttle_reasons.active")
-CLOCK_FLAG = 0.9   # flag when min busy SM clock < 0.9 x median (D27)
-BUSY_UTIL = 50     # percent
+MATMUL_OPS = ("q", "k", "v", "o_proj", "gate", "up", "down", "lm_head")
+# Table labels and order of the systems (D28).
+SYSTEMS = {"ours": "ours (GPU)", "ours-control": "ours (GPU), control at the end", "cpu": "ours (CPU)"}
 
 
 # ---------------------------------------------------------------- statistics (pure)
@@ -63,6 +68,11 @@ def flat_stats(v: list[float]) -> dict:
     return {"median": median(v), "min": min(v), "max": max(v), "cv": cv}
 
 
+def per(x: float, ms: float) -> float | None:
+    """x per millisecond, or None for a time that read as 0 (a clock too coarse for the work)."""
+    return x / ms if ms > 0 else None
+
+
 def compulsory_bytes(model: dict, context: int, steps: int) -> float:
     """Mean compulsory bytes over the steps at positions context .. context+steps-1: the
     weights once, plus (position + 1) cached positions of K and V (D27)."""
@@ -70,21 +80,35 @@ def compulsory_bytes(model: dict, context: int, steps: int) -> float:
     return model["weight_bytes"] + model["kv_bytes_per_position"] * mean_positions
 
 
-def decode_row(rec: dict, read_ceiling_gbs: float | None) -> dict:
-    gpu, wall = rep_stats(rec["gpu_ms"]), rep_stats(rec["wall_ms"])
-    b = compulsory_bytes(rec["model"], rec["context"], rec["steps"])
-    gbs = b / gpu["median"] / 1e6
-    peak = rec["device"]["peak_bandwidth_gbs"]
-    return {"context": rec["context"], "steps": rec["steps"], "reps": rec["reps"], "gpu_ms": gpu, "wall_ms": wall,
-            "tokens_per_s": 1000.0 / wall["median"], "compulsory_gb": b / 1e9, "achieved_gbs": gbs,
-            "pct_of_peak": 100 * gbs / peak,
-            "pct_of_read_ceiling": 100 * gbs / read_ceiling_gbs if read_ceiling_gbs else None}
+def decode_row(rec: dict, model: dict, peak_gbs: float | None, read_ceiling_gbs: float | None,
+               system: str) -> dict:
+    """One decode measurement. gpu_ms is optional (llama.cpp and the CPU have none)."""
+    if rec.get("skipped"):
+        return {"system": system, "context": rec["context"], "skipped": rec["skipped"]}
+    wall = rep_stats(rec["wall_ms"])
+    gpu = rep_stats(rec["gpu_ms"]) if rec.get("gpu_ms") else None
+    b = compulsory_bytes(model, rec["context"], rec["steps"])
+    gbs_wall = per(b / 1e6, wall["median"])
+    gbs_gpu = per(b / 1e6, gpu["median"]) if gpu else None
+    gbs = gbs_gpu if gbs_gpu is not None else gbs_wall
+    return {"system": system, "context": rec["context"], "steps": rec["steps"], "reps": rec["reps"],
+            "reps_requested": rec.get("reps_requested", rec["reps"]), "budget_hit": rec.get("budget_hit", False),
+            "gpu_ms": gpu, "wall_ms": wall, "tokens_per_s": per(1000.0, wall["median"]), "compulsory_gb": b / 1e9,
+            "achieved_gbs_gpu": gbs_gpu, "achieved_gbs_wall": gbs_wall,
+            "pct_of_peak": 100 * gbs / peak_gbs if peak_gbs and gbs is not None else None,
+            "pct_of_read_ceiling": 100 * gbs / read_ceiling_gbs if read_ceiling_gbs and gbs is not None else None,
+            "windows": rec.get("windows", []), "tokens": rec.get("tokens")}
 
 
-def prefill_row(rec: dict) -> dict:
-    gpu, wall = flat_stats(rec["gpu_ms"]), flat_stats(rec["wall_ms"])
-    return {"length": rec["length"], "reps": rec["reps"], "gpu_ms": gpu, "ttft_ms": wall,
-            "prompt_tokens_per_s": rec["length"] * 1000.0 / wall["median"]}
+def prefill_row(rec: dict, system: str) -> dict:
+    if rec.get("skipped"):
+        return {"system": system, "length": rec["length"], "skipped": rec["skipped"]}
+    wall = flat_stats(rec["wall_ms"])
+    gpu = flat_stats(rec["gpu_ms"]) if rec.get("gpu_ms") else None
+    return {"system": system, "length": rec["length"], "reps": rec["reps"],
+            "reps_requested": rec.get("reps_requested", rec["reps"]), "budget_hit": rec.get("budget_hit", False),
+            "gpu_ms": gpu, "ttft_ms": wall, "prompt_tokens_per_s": per(rec["length"] * 1000.0, wall["median"]),
+            "windows": rec.get("windows", [])}
 
 
 def bandwidth_row(rec: dict) -> dict:
@@ -93,7 +117,8 @@ def bandwidth_row(rec: dict) -> dict:
     peak = rec["device"]["peak_bandwidth_gbs"]
     r, c = flat_stats(read), flat_stats(copy)
     return {"bytes": rec["bytes"], "reps": rec["reps"], "read_gbs": r, "copy_gbs": c, "peak_gbs": peak,
-            "read_pct_of_peak": 100 * r["median"] / peak, "copy_pct_of_peak": 100 * c["median"] / peak}
+            "read_pct_of_peak": 100 * r["median"] / peak, "copy_pct_of_peak": 100 * c["median"] / peak,
+            "windows": rec.get("windows", [])}
 
 
 def breakdown_rows(rec: dict) -> dict:
@@ -110,49 +135,18 @@ def breakdown_rows(rec: dict) -> dict:
         o["pct_of_step"] = 100 * o["median_ms"] / step_ms
     ops.sort(key=lambda o: -o["median_ms"])
     return {"context": rec["context"], "steps": rec["steps"], "reps": rec["reps"], "step_gpu_ms": step_ms,
-            "sum_of_op_medians_ms": total, "wall_ms": rep_stats(rec["wall_ms"])["median"], "ops": ops}
+            "sum_of_op_medians_ms": total, "wall_ms": rep_stats(rec["wall_ms"])["median"], "ops": ops,
+            "windows": rec.get("windows", [])}
 
 
-MATMUL_OPS = ("q", "k", "v", "o_proj", "gate", "up", "down", "lm_head")
-
-
-def is_zero_mask(x: str) -> bool:
-    """nvidia-smi's throttle-reasons bitmask: 0x0 means not throttled."""
-    try:
-        return int(x, 16) == 0
-    except ValueError:
-        return False
-
-
-def clock_summary(samples: list[dict]) -> dict:
-    """SM clock over busy samples; flagged if its min < CLOCK_FLAG x its median."""
-    busy = [s for s in samples if s.get("util") is not None and s["util"] >= BUSY_UTIL and s.get("sm") is not None]
-    if not busy:
-        return {"busy_samples": 0, "flagged": False, "note": "no busy samples"}
-    sm = [s["sm"] for s in busy]
-    med, lo = median(sm), min(sm)
-    reasons = sorted({s["throttle"] for s in busy if s.get("throttle") and not is_zero_mask(s["throttle"])})
-    return {"busy_samples": len(busy), "sm_median_mhz": med, "sm_min_mhz": lo, "sm_max_mhz": max(sm),
-            "mem_median_mhz": median([s["mem"] for s in busy if s.get("mem") is not None] or [0]),
-            "temp_max_c": max((s["temp"] for s in busy if s.get("temp") is not None), default=None),
-            "power_max_w": max((s["power"] for s in busy if s.get("power") is not None), default=None),
-            "throttle_reasons": reasons, "flagged": lo < CLOCK_FLAG * med}
-
-
-def parse_smi_csv(text: str) -> list[dict]:
-    def f(x):
-        try:
-            return float(x)
-        except ValueError:
-            return None
-    out = []
-    for row in csv.reader(io.StringIO(text)):
-        if len(row) < 7:
-            continue
-        row = [c.strip() for c in row]
-        out.append({"t": row[0], "util": f(row[1]), "sm": f(row[2]), "mem": f(row[3]), "temp": f(row[4]),
-                    "power": f(row[5]), "throttle": row[6]})
-    return out
+def first_difference(a: list[int] | None, b: list[int] | None) -> int | None:
+    """Index of the first differing id (None if equal over the shorter length)."""
+    if not a or not b:
+        return None
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return None
 
 
 def parse_ncu_csv(text: str) -> dict:
@@ -185,6 +179,237 @@ def parse_ncu_csv(text: str) -> dict:
     return {"kernels": kernels, "total": total}
 
 
+# ---------------------------------------------------------------- the summary (pure)
+
+GPU_PHASES = {"ours_decode": "ours", "ours_control": "ours-control"}
+
+
+def by_phase(recs: list[dict], phase: str) -> list[dict]:
+    return [r for r in recs if r.get("phase") == phase]
+
+
+def build_summary(recs: list[dict], samples: list[dict], meta: dict) -> dict:
+    """Every table of summary.json from the tagged records and the session's samples."""
+    ours = by_phase(recs, "ours_decode")
+    model_rec = next(r for r in ours if not r.get("skipped"))
+    model, peak = model_rec["model"], model_rec["device"]["peak_bandwidth_gbs"]
+    bw = {k: bandwidth_row(by_phase(recs, f"bandwidth_{k}")[-1]) for k in ("start", "end")
+          if by_phase(recs, f"bandwidth_{k}")}
+    ceiling = bw["start"]["read_gbs"]["median"] if "start" in bw else None
+
+    decode = [decode_row(r, model, peak, ceiling, system) for phase, system in GPU_PHASES.items()
+              for r in by_phase(recs, phase)]
+    decode += [decode_row(r, model, peak, ceiling, r["system"]) for r in recs if r.get("phase") == "baseline_decode"]
+    prefill = [prefill_row(r, "ours") for r in by_phase(recs, "ours_prefill")]
+    prefill += [prefill_row(r, r["system"]) for r in recs if r.get("phase") == "baseline_prefill"]
+    breakdown = [breakdown_rows(r) for r in by_phase(recs, "ours_breakdown")]
+    cpu_decode = [decode_row(r, model, None, None, "cpu") for r in by_phase(recs, "cpu_decode")]
+    cpu_prefill = [prefill_row(r, "cpu") for r in by_phase(recs, "cpu_prefill")]
+
+    # Clocks per GPU row, the session's steady state, the flag, energy (D28).
+    gpu_rows = [r for r in decode + prefill + breakdown + list(bw.values()) if not r.get("skipped")]
+    for r in gpu_rows:
+        r["clock"] = clocks.window_stats(samples, r["windows"])
+    steady = clocks.steady_state_mhz(samples, [w for r in gpu_rows for w in r["windows"]])
+    for r in gpu_rows:
+        r["flagged"] = clocks.flagged(r["clock"], steady)
+    for r in decode:
+        if not r.get("skipped"):
+            r["j_per_token"] = clocks.joules(r["clock"], r["wall_ms"]["median"] / 1000)
+    for r in prefill:
+        if not r.get("skipped"):
+            r["j_per_prompt"] = clocks.joules(r["clock"], r["ttft_ms"]["median"] / 1000)
+
+    plain = {r["context"]: r for r in decode if r["system"] == "ours" and not r.get("skipped")}
+    for b in breakdown:  # the recorder's own cost: step time with it against without it, same session
+        b["no_recorder_step_gpu_ms"] = plain[b["context"]]["gpu_ms"]["median"] if b["context"] in plain else None
+    drift = []
+    for r in decode:
+        if r["system"] == "ours-control" and not r.get("skipped") and r["context"] in plain:
+            first = plain[r["context"]]["gpu_ms"]["median"]
+            drift.append({"context": r["context"], "first_gpu_ms": first, "control_gpu_ms": r["gpu_ms"]["median"],
+                          "change_pct": 100 * (r["gpu_ms"]["median"] / first - 1)})
+    ids = []
+    for r in decode:
+        if r["system"] not in ("ours", "ours-control") and r.get("tokens") and r["context"] in plain:
+            ids.append({"system": r["system"], "context": r["context"], "n": len(r["tokens"]),
+                        "first_difference": first_difference(plain[r["context"]]["tokens"], r["tokens"])})
+    end_t = max((w[1] for r in gpu_rows for w in r["windows"]), default=None)
+    start_t = min((w[0] for r in gpu_rows for w in r["windows"]), default=None)
+    other = [s for s in clocks.busy(samples, 1) if start_t is not None and start_t <= s["t"] <= end_t]
+    return {
+        "meta": {**meta, "device": model_rec["device"], "peak_gbs": peak, "nvcc": model_rec["device"]["nvcc"],
+                 "weight_bytes": model["weight_bytes"], "file_data_bytes": model["file_data_bytes"],
+                 "kv_bytes_per_position": model["kv_bytes_per_position"],
+                 "footprint_mib": model_rec["device_footprint_bytes"] / 2**20,
+                 "cpu_host": next((r["host"] for r in by_phase(recs, "cpu_decode") + by_phase(recs, "cpu_prefill")
+                                   if "host" in r), None)},
+        "conditions": {**meta.get("conditions", {}), "steady_state_sm_mhz": steady,
+                       "samples": len(samples), "gpu1_busy_samples_during_gpu_rows": len(other)},
+        "bandwidth": bw, "decode": decode, "prefill": prefill, "breakdown": breakdown, "drift": drift, "ids": ids,
+        "cpu_decode": cpu_decode, "cpu_prefill": cpu_prefill, "profilers": meta.get("profilers", {}),
+    }
+
+
+# ---------------------------------------------------------------- summary.md
+
+def fmt_range(s: dict | None, digits: int = 2) -> str:
+    if not s:
+        return "–"
+    return f"{s['median']:.{digits}f} ({s['min']:.{digits}f}–{s['max']:.{digits}f})"
+
+
+def fmt(v, digits: int = 1, none: str = "–") -> str:
+    return none if v is None else f"{v:.{digits}f}"
+
+
+def label(system: str) -> str:
+    return SYSTEMS.get(system, system)
+
+
+def clock_cells(r: dict) -> str:
+    c = r.get("clock") or {}
+    if not c.get("busy_samples"):
+        return "– | – | 0"
+    return f"{c['sm_median_mhz']:.0f} | {fmt(c.get('power_mean_w'))} | {c['busy_samples']}"
+
+
+def clock_text(r: dict) -> str:
+    c = r.get("clock") or {}
+    if not c.get("busy_samples"):
+        return "no busy samples"
+    return f"SM {c['sm_median_mhz']:.0f} MHz, {fmt(c.get('power_mean_w'))} W, {c['busy_samples']} busy samples"
+
+
+def flag_cell(r: dict) -> str:
+    return "**FLAGGED**" if r.get("flagged") else "ok"
+
+
+def summary_md(S: dict) -> str:
+    m, cond = S["meta"], S["conditions"]
+    gpu_name = (m.get("gpu") or {}).get("name") or m["device"]["name"]
+    L = [f"# Benchmark summary: {m['model']} fp32 on {gpu_name}", "",
+         f"- commit `{m['commit']}`, {m['date']}; generated by `bench/run_bench.py` from the programs' records",
+         f"- GPU: {m.get('gpu', {})}; peak bandwidth from specs {m['peak_gbs']:.1f} GB/s; nvcc {m['nvcc']}",
+         f"- compulsory weight bytes per token {m['weight_bytes'] / 1e9:.4f} GB (model.bin data "
+         f"{m['file_data_bytes'] / 1e9:.4f} GB); KV {m['kv_bytes_per_position']} bytes per position; "
+         f"our device footprint {m['footprint_mib']:.1f} MiB",
+         "- statistics: median of per-repetition medians (min–max of those medians); CV over repetitions",
+         "", "## Measurement conditions (D28)", ""]
+    ss = cond.get("steady_state_sm_mhz")
+    L.append(f"- steady-state SM clock (median of every busy sample in every GPU row's windows): "
+             f"{fmt(ss, 0)} MHz; a row is flagged when its own median is more than 10% from it")
+    L.append(f"- GPU 1 busy samples during the GPU rows: {cond.get('gpu1_busy_samples_during_gpu_rows')} "
+             f"(must be 0); environment {cond.get('env', {})}")
+    for name, p in cond.get("preheats", {}).items():
+        L.append(f"- pre-heat before {name}: {p.get('status')}"
+                 + (f" after {p['seconds']} s (SM median last 10 s {fmt(p.get('sm_last_10s_mhz'), 0)} MHz, "
+                    f"previous 10 s {fmt(p.get('sm_prev_10s_mhz'), 0)} MHz)" if "seconds" in p else ""))
+    L += ["- clock columns: median SM MHz and mean power (W) of GPU 0's busy samples (utilization ≥ 50%) inside the "
+          "row's timed windows; energy = mean power × median wall time, an estimate from sampled power", ""]
+    if S["bandwidth"]:
+        L += ["## Bandwidth ceiling", "",
+              "| When | Read-only kernel GB/s | % of peak | Copy (read + write) GB/s | % of peak | SM MHz | W | Samples | Flag |",
+              "|---|---|---|---|---|---|---|---|---|"]
+        for k, b in S["bandwidth"].items():
+            L.append(f"| {k} ({b['bytes'] / 2**20:.0f} MiB × {b['reps']}) | {fmt_range(b['read_gbs'], 1)} | "
+                     f"{b['read_pct_of_peak']:.1f} | {fmt_range(b['copy_gbs'], 1)} | {b['copy_pct_of_peak']:.1f} | "
+                     f"{clock_cells(b)} | {flag_cell(b)} |")
+        L.append("")
+    if S["decode"]:
+        L += ["## Decode on the GPU (one sequence, greedy)", "",
+              "GB/s from GPU time where the system has it, and from wall time for every system; "
+              "% of peak and of the read ceiling use the first of the two.", "",
+              "| L | System | GPU ms/token | Wall ms/token | Tokens/s | GB/s (GPU) | GB/s (wall) | % of peak | "
+              "% of ceiling | CV | SM MHz | W | Samples | J/token | Flag |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in sorted(S["decode"], key=lambda r: r["context"]):
+            if r.get("skipped"):
+                L.append(f"| {r['context']} | {label(r['system'])} | skipped: {r['skipped']} |" + " |" * 12)
+                continue
+            cv = (r["gpu_ms"] or r["wall_ms"])["cv"]
+            L.append(f"| {r['context']} | {label(r['system'])} | {fmt_range(r['gpu_ms'])} | {fmt_range(r['wall_ms'])} | "
+                     f"{fmt(r['tokens_per_s'], 2)} | {fmt(r['achieved_gbs_gpu'])} | {fmt(r['achieved_gbs_wall'])} | "
+                     f"{fmt(r['pct_of_peak'])} | {fmt(r['pct_of_read_ceiling'])} | {cv:.4f} | {clock_cells(r)} | "
+                     f"{fmt(r.get('j_per_token'), 3)} | {flag_cell(r)} |")
+        L.append("")
+    if S["drift"]:
+        L.append("Control at the end of the session against the first measurement (GPU ms/token): " + "; ".join(
+            f"L = {d['context']}: {d['first_gpu_ms']:.2f} → {d['control_gpu_ms']:.2f} ({d['change_pct']:+.2f}%)"
+            for d in S["drift"]) + ".")
+        L.append("")
+    if S["ids"]:
+        L.append("Generated ids against ours (pseudo-random prompts, so near-ties can differ legitimately): " + "; ".join(
+            f"{label(i['system'])} L = {i['context']}: "
+            + ("all equal" if i["first_difference"] is None else f"first difference at id {i['first_difference']}")
+            + f" of {i['n']}" for i in S["ids"]) + ".")
+        L.append("")
+    if S["prefill"]:
+        L += ["## Time to first token on the GPU (prefill)", "",
+              "| T | System | TTFT ms (wall) | GPU ms | Prompt tokens/s | CV | SM MHz | W | Samples | J/prompt | Flag |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in sorted(S["prefill"], key=lambda r: r["length"]):
+            if r.get("skipped"):
+                L.append(f"| {r['length']} | {label(r['system'])} | skipped: {r['skipped']} |" + " |" * 8)
+                continue
+            L.append(f"| {r['length']} | {label(r['system'])} | {fmt_range(r['ttft_ms'], 1)} | {fmt_range(r['gpu_ms'], 1)} | "
+                     f"{fmt(r['prompt_tokens_per_s'])} | {r['ttft_ms']['cv']:.4f} | {clock_cells(r)} | "
+                     f"{fmt(r.get('j_per_prompt'), 2)} | {flag_cell(r)} |")
+        L.append("")
+    host = m.get("cpu_host") or {}
+    if S["cpu_decode"] or S["cpu_prefill"]:
+        L += ["## Our CPU engine (reference engine: double accumulation, no SIMD work)", "",
+              f"OpenMP threads {host.get('omp_max_threads')} (OMP_NUM_THREADS={host.get('omp_num_threads_env')!r}, "
+              f"{host.get('logical_cpus')} logical CPUs); matmul and attention use them, the other ops are serial. "
+              "Decode: one prefill, the KV cache restored before each repetition (D28).", "",
+              "| Measure | Wall ms (median, min–max) | Tokens/s | GB/s (wall) | Repetitions |", "|---|---|---|---|---|"]
+        for r in S["cpu_decode"]:
+            if r.get("skipped"):
+                L.append(f"| decode L = {r['context']} | skipped: {r['skipped']} | | | |")
+                continue
+            L.append(f"| decode L = {r['context']}, per token | {fmt_range(r['wall_ms'], 1)} | {fmt(r['tokens_per_s'], 3)} | "
+                     f"{fmt(r['achieved_gbs_wall'], 2)} | {r['reps']} of {r['reps_requested']}"
+                     + (" (time budget)" if r["budget_hit"] else "") + " |")
+        for r in S["cpu_prefill"]:
+            if r.get("skipped"):
+                L.append(f"| TTFT T = {r['length']} | skipped: {r['skipped']} | | | |")
+                continue
+            L.append(f"| TTFT T = {r['length']} | {fmt_range(r['ttft_ms'], 0)} | {fmt(r['prompt_tokens_per_s'], 3)} (prompt) | – | "
+                     f"{r['reps']} of {r['reps_requested']}" + (" (time budget)" if r["budget_hit"] else "") + " |")
+        L.append("")
+    for b in S["breakdown"]:
+        mm = sum(o["median_ms"] for o in b["ops"] if o["op"] in MATMUL_OPS)
+        nr = b.get("no_recorder_step_gpu_ms")
+        L += [f"## Per-op breakdown, decode at L = {b['context']} (event recorder)", "",
+              f"Step GPU time with the recorder {b['step_gpu_ms']:.3f} ms; sum of per-op medians "
+              f"{b['sum_of_op_medians_ms']:.3f} ms; without the recorder "
+              + (f"{nr:.3f} ms (decode table, same session; recorder overhead {100 * (b['step_gpu_ms'] / nr - 1):+.2f}%)"
+                 if nr else "not measured at this context")
+              + f"; matmuls (q, k, v, o_proj, gate, up, down, lm_head) {mm:.3f} ms = "
+              f"{100 * mm / b['step_gpu_ms']:.1f}% of the step. Clock: {clock_text(b)}, {flag_cell(b)}.",
+              "", "| Op | Calls/step | ms/step (median) | % of step |", "|---|---|---|---|"]
+        for o in b["ops"]:
+            L.append(f"| `{o['op']}` | {o['calls_per_step']} | {o['median_ms']:.3f} | {o['pct_of_step']:.1f} |")
+        L.append("")
+    pr = S.get("profilers", {})
+    if pr:
+        L += ["## Cross-checks (one decode step of ours)", ""]
+        for tool in ("nsys", "ncu"):
+            if tool in pr:
+                L.append(f"- {tool}: {pr[tool]['status']}")
+        n = pr.get("ncu", {})
+        if n.get("total"):
+            t = n["total"]
+            L += [f"- ncu totals: {t['launches']:.0f} kernel launches, kernel time {t['time_ns'] / 1e6:.3f} ms, "
+                  f"DRAM read {t['dram_read_bytes'] / 1e9:.4f} GB, write {t['dram_write_bytes'] / 1e9:.4f} GB", "",
+                  "| Kernel | Launches | Time ms | DRAM read GB | DRAM write GB |", "|---|---|---|---|---|"]
+            for name, k in sorted(n["kernels"].items(), key=lambda kv: -kv[1]["time_ns"]):
+                L.append(f"| `{name}` | {k['launches']} | {k['time_ns'] / 1e6:.3f} | {k['dram_read_bytes'] / 1e9:.4f} | "
+                         f"{k['dram_write_bytes'] / 1e9:.4f} |")
+        L.append("")
+    return "\n".join(L) + "\n"
+
+
 # ---------------------------------------------------------------- running
 
 class Log:
@@ -196,32 +421,6 @@ class Log:
         print(line, flush=True)
         self.f.write(line + "\n")
         self.f.flush()
-
-
-class ClockSampler:
-    """nvidia-smi every 200 ms while a call runs; samples() parses them afterwards."""
-
-    def __init__(self, path: Path, log: Log):
-        self.path, self.log, self.proc = path, log, None
-
-    def __enter__(self):
-        smi = shutil.which("nvidia-smi")
-        if smi:
-            self.out = open(self.path, "w")
-            self.proc = subprocess.Popen([smi, "-i", "0", f"--query-gpu={SMI_FIELDS}", "--format=csv,noheader,nounits",
-                                          "-lms", "200"], stdout=self.out, stderr=subprocess.DEVNULL)
-        else:
-            self.log("nvidia-smi not found: clocks not sampled")
-        return self
-
-    def __exit__(self, *exc):
-        if self.proc:
-            self.proc.terminate()
-            self.proc.wait()
-            self.out.close()
-
-    def samples(self) -> list[dict]:
-        return parse_smi_csv(self.path.read_text()) if self.proc else []
 
 
 def find_tool(name: str) -> str | None:
@@ -241,21 +440,28 @@ def exe(build: Path, name: str) -> Path:
     raise FileNotFoundError(f"{name} is not built in {build}")
 
 
-def run_call(name: str, cmd: list[str], raw: Path, log: Log) -> list[dict]:
-    """One llm_bench call under the clock sampler. Returns the clock summary in a list of
-    one dict (with the call's name)."""
+def load_jsonl(path: Path) -> list[dict]:
+    return [json.loads(l) for l in path.read_text().splitlines() if l.strip()] if path.is_file() else []
+
+
+def run_phase(phase: str, cmd: list, raw: Path, log: Log, env: dict | None = None) -> list[dict]:
+    """One program run whose records go to raw/<phase>.jsonl; returns them tagged with the phase.
+    cmd must not contain --out: it is added here."""
+    out = raw / f"{phase}.jsonl"
+    out.unlink(missing_ok=True)
+    cmd = [str(c) for c in cmd] + ["--out", str(out)]
     log(f"$ {' '.join(cmd)}")
     t0 = time.monotonic()
-    with ClockSampler(raw / f"smi_{name}.csv", log) as s:
-        r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     log(r.stdout.rstrip())
     if r.returncode != 0:
         log(r.stderr.rstrip())
-        raise RuntimeError(f"llm_bench {name} failed with exit {r.returncode}")
-    clocks = clock_summary(s.samples())
-    clocks.update(call=name, seconds=round(time.monotonic() - t0, 1))
-    log(f"  [{clocks['seconds']} s] clocks: {json.dumps({k: v for k, v in clocks.items() if k != 'call'})}")
-    return clocks
+        raise RuntimeError(f"{phase} failed with exit {r.returncode}")
+    log(f"  [{time.monotonic() - t0:.1f} s] {phase}")
+    recs = load_jsonl(out)
+    for rec in recs:
+        rec["phase"] = phase
+    return recs
 
 
 def run_profilers(bench: Path, model_bin: Path, context: int, raw: Path, log: Log) -> dict:
@@ -320,93 +526,7 @@ def git_commit() -> str:
     return r.stdout.strip() if r.returncode == 0 else "unknown"
 
 
-# ---------------------------------------------------------------- summary.md
-
-def fmt_range(s: dict, digits: int = 2) -> str:
-    return f"{s['median']:.{digits}f} ({s['min']:.{digits}f}–{s['max']:.{digits}f})"
-
-
-def summary_md(S: dict) -> str:
-    m = S["meta"]
-    L = [f"# Benchmark summary: {m['model']} fp32 on {m['gpu'].get('name') or m['device']['name']}", "",
-         f"- commit `{m['commit']}`, {m['date']}; generated by `bench/run_bench.py` from `llm_bench` records",
-         f"- GPU: {m['gpu']}; peak bandwidth from specs {m['peak_gbs']:.1f} GB/s; nvcc {m['nvcc']}",
-         f"- compulsory weight bytes per token {m['weight_bytes'] / 1e9:.4f} GB (model.bin data "
-         f"{m['file_data_bytes'] / 1e9:.4f} GB); KV {m['kv_bytes_per_position']} bytes per position; "
-         f"device footprint {m['footprint_mib']:.1f} MiB",
-         f"- statistics: median of per-repetition medians (min–max of those medians); CV over repetitions", ""]
-    bw = S.get("bandwidth")
-    if bw:
-        L += ["## Bandwidth ceiling", "",
-              "| Measure | GB/s median (min–max) | % of peak |", "|---|---|---|",
-              f"| read-only float4 kernel, {bw['bytes'] / 2**20:.0f} MiB | {fmt_range(bw['read_gbs'], 1)} | "
-              f"{bw['read_pct_of_peak']:.1f} |",
-              f"| device-to-device cudaMemcpy (read + write) | {fmt_range(bw['copy_gbs'], 1)} | {bw['copy_pct_of_peak']:.1f} |",
-              ""]
-    if S.get("decode"):
-        L += ["## Decode (one sequence, greedy)", "",
-              "| Context L | GPU ms/token | Wall ms/token | Tokens/s (wall) | Compulsory GB | Achieved GB/s | "
-              "% of peak | % of read ceiling | CV (GPU) |",
-              "|---|---|---|---|---|---|---|---|---|"]
-        for r in S["decode"]:
-            ceil = f"{r['pct_of_read_ceiling']:.1f}" if r["pct_of_read_ceiling"] is not None else "–"
-            L.append(f"| {r['context']} | {fmt_range(r['gpu_ms'])} | {fmt_range(r['wall_ms'])} | {r['tokens_per_s']:.2f} | "
-                     f"{r['compulsory_gb']:.4f} | {r['achieved_gbs']:.1f} | {r['pct_of_peak']:.1f} | {ceil} | "
-                     f"{r['gpu_ms']['cv']:.4f} |")
-        L.append("")
-    if S.get("prefill"):
-        L += ["## Time to first token (prefill)", "",
-              "| Prompt T | TTFT ms (wall) | GPU ms | Prompt tokens/s | CV (wall) |", "|---|---|---|---|---|"]
-        for r in S["prefill"]:
-            L.append(f"| {r['length']} | {fmt_range(r['ttft_ms'], 1)} | {fmt_range(r['gpu_ms'], 1)} | "
-                     f"{r['prompt_tokens_per_s']:.1f} | {r['ttft_ms']['cv']:.4f} |")
-        L.append("")
-    for b in S.get("breakdown", []):
-        nr = (f"{b['no_recorder_step_gpu_ms']:.3f} ms (decode table)" if b.get("no_recorder_step_gpu_ms")
-              else "not measured at this context")
-        mm = sum(o["median_ms"] for o in b["ops"] if o["op"] in MATMUL_OPS)
-        L += [f"## Per-op breakdown, decode at L = {b['context']} (event recorder)", "",
-              f"Step GPU time with the recorder {b['step_gpu_ms']:.3f} ms; sum of per-op medians "
-              f"{b['sum_of_op_medians_ms']:.3f} ms; without the recorder {nr}; matmuls (q, k, v, o_proj, gate, up, down, lm_head) "
-              f"{mm:.3f} ms = {100 * mm / b['step_gpu_ms']:.1f}% of the step.", "",
-              "| Op | Calls/step | ms/step (median) | % of step |", "|---|---|---|---|"]
-        for o in b["ops"]:
-            L.append(f"| `{o['op']}` | {o['calls_per_step']} | {o['median_ms']:.3f} | {o['pct_of_step']:.1f} |")
-        L.append("")
-    pr = S.get("profilers", {})
-    if pr:
-        L += ["## Cross-checks (one decode step)", ""]
-        for tool in ("nsys", "ncu"):
-            if tool in pr:
-                L.append(f"- {tool}: {pr[tool]['status']}")
-        n = pr.get("ncu", {})
-        if n.get("total"):
-            t = n["total"]
-            L += [f"- ncu totals: {t['launches']:.0f} kernel launches, kernel time {t['time_ns'] / 1e6:.3f} ms, "
-                  f"DRAM read {t['dram_read_bytes'] / 1e9:.4f} GB, write {t['dram_write_bytes'] / 1e9:.4f} GB "
-                  f"(compulsory {S['meta']['profile_compulsory_gb']:.4f} GB)", "",
-                  "| Kernel | Launches | Time ms | DRAM read GB | DRAM write GB |", "|---|---|---|---|---|"]
-            for name, k in sorted(n["kernels"].items(), key=lambda kv: -kv[1]["time_ns"]):
-                L.append(f"| `{name}` | {k['launches']} | {k['time_ns'] / 1e6:.3f} | {k['dram_read_bytes'] / 1e9:.4f} | "
-                         f"{k['dram_write_bytes'] / 1e9:.4f} |")
-        L.append("")
-    L += ["## Clocks per call (nvidia-smi every 200 ms, busy samples)", "",
-          "| Call | Seconds | Busy samples | SM MHz median (min–max) | Mem MHz | Max °C | Max W | Throttle reasons | Flag |",
-          "|---|---|---|---|---|---|---|---|---|"]
-    for c in S["clocks"]:
-        if c["busy_samples"]:
-            L.append(f"| {c['call']} | {c['seconds']} | {c['busy_samples']} | {c['sm_median_mhz']:.0f} "
-                     f"({c['sm_min_mhz']:.0f}–{c['sm_max_mhz']:.0f}) | {c['mem_median_mhz']:.0f} | {c['temp_max_c']} | "
-                     f"{c['power_max_w']} | {', '.join(c['throttle_reasons']) or '–'} | "
-                     f"{'**FLAGGED**' if c['flagged'] else 'ok'} |")
-        else:
-            L.append(f"| {c['call']} | {c['seconds']} | 0 | – | – | – | – | – | {c.get('note', '')} |")
-    return "\n".join(L) + "\n"
-
-
-# ---------------------------------------------------------------- main
-
-def main(argv: list[str]) -> int:
+def parse_args(argv: list[str]) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--build", type=Path, default=REPO / "build")
     ap.add_argument("--repo", default="meta-llama/Llama-3.2-1B", help="HF repo to convert (pinned revision)")
@@ -421,11 +541,23 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--warmup", type=int, default=5)
     ap.add_argument("--mib", type=int, default=1024)
-    ap.add_argument("--bandwidth-reps", type=int, default=20)
+    ap.add_argument("--bandwidth-reps", type=int, default=300)
     ap.add_argument("--profile-context", type=int, default=128)
+    ap.add_argument("--preheat-min-s", type=float, default=90.0)
+    ap.add_argument("--preheat-max-s", type=float, default=300.0)
+    ap.add_argument("--cpu-contexts", default="128,512")
+    ap.add_argument("--cpu-lengths", default="16,128")
+    ap.add_argument("--cpu-budget-s", type=float, default=2700.0)
+    ap.add_argument("--cpu-threads", type=int, default=os.cpu_count() or 1, help="OMP_NUM_THREADS (default: nproc)")
+    ap.add_argument("--no-cpu", action="store_true")
     ap.add_argument("--no-profilers", action="store_true")
-    args = ap.parse_args(argv)
+    return ap.parse_args(argv)
 
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if hasattr(sys.stdout, "reconfigure"):  # a console without UTF-8 (Windows) must not end the run
+        sys.stdout.reconfigure(errors="replace")
     commit = git_commit()
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     summary_dir = args.summary_dir or REPO / "bench" / "results" / f"{date}_{commit[:7]}"
@@ -434,8 +566,11 @@ def main(argv: list[str]) -> int:
     summary_dir.mkdir(parents=True, exist_ok=True)
     log = Log(raw / "run_bench.log")
     bench = exe(args.build, "llm_bench")
-    jsonl = raw / "llm_bench.jsonl"
-    jsonl.unlink(missing_ok=True)  # one run per raw directory: the summary reads every record
+    # One GPU, and CUDA's device 0 is nvidia-smi's index 0 (D28).
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    env_seen = {k: os.environ.get(k) for k in ("CUDA_DEVICE_ORDER", "CUDA_VISIBLE_DEVICES")}
+    log(f"environment: {env_seen}")
 
     converted = None
     model_bin, model_name = args.model_bin, args.repo
@@ -448,60 +583,56 @@ def main(argv: list[str]) -> int:
         model_bin = converted
     else:
         model_name = model_bin.name
+
+    smi_csv = raw / "smi.csv"
+    sampler = clocks.Sampler(smi_csv).start()
+    log("clock sampler: " + ("nvidia-smi every 200 ms, all GPUs" if sampler.active else "nvidia-smi not found"))
+    heat = [bench, "heat", "--model", model_bin, "--seconds", int(args.preheat_max_s) + 30,
+            "--out", raw / "heat.jsonl"]
+    preheat = lambda: clocks.preheat(heat, smi_csv, args.preheat_min_s, args.preheat_max_s, log)  # noqa: E731
+    decode_args = ["--contexts", args.contexts, "--steps", args.steps, "--reps", args.reps, "--warmup", args.warmup]
+    recs, preheats, profilers = [], {}, {}
     try:
-        clocks = []
-        common = ["--model", str(model_bin), "--out", str(jsonl)]
-        clocks.append(run_call("bandwidth", [str(bench), "bandwidth", "--mib", str(args.mib), "--reps",
-                                             str(args.bandwidth_reps), "--out", str(jsonl)], raw, log))
-        clocks.append(run_call("decode", [str(bench), "decode", *common, "--contexts", args.contexts, "--steps",
-                                          str(args.steps), "--reps", str(args.reps), "--warmup", str(args.warmup)],
-                               raw, log))
-        clocks.append(run_call("prefill", [str(bench), "prefill", *common, "--lengths", args.lengths, "--reps",
-                                           str(args.reps)], raw, log))
-        clocks.append(run_call("breakdown", [str(bench), "breakdown", *common, "--contexts", args.breakdown_contexts,
-                                             "--steps", str(args.breakdown_steps), "--reps", str(args.reps),
-                                             "--warmup", str(args.warmup)], raw, log))
-        profilers = {} if args.no_profilers else run_profilers(bench, model_bin, args.profile_context, raw, log)
-        # A short decode run at the end, to detect drift over the session (D27).
-        clocks.append(run_call("decode_again", [str(bench), "decode", *common, "--contexts",
-                                                args.contexts.split(",")[0], "--steps", str(args.steps), "--reps",
-                                                str(args.reps), "--warmup", str(args.warmup)], raw, log))
+        preheats["ours"] = preheat()
+        recs += run_phase("bandwidth_start", [bench, "bandwidth", "--mib", args.mib, "--reps", args.bandwidth_reps],
+                          raw, log)
+        recs += run_phase("ours_decode", [bench, "decode", "--model", model_bin, *decode_args], raw, log)
+        recs += run_phase("ours_prefill", [bench, "prefill", "--model", model_bin, "--lengths", args.lengths,
+                                           "--reps", args.reps], raw, log)
+        recs += run_phase("ours_breakdown", [bench, "breakdown", "--model", model_bin, "--contexts",
+                                             args.breakdown_contexts, "--steps", args.breakdown_steps, "--reps",
+                                             args.reps, "--warmup", args.warmup], raw, log)
+        preheats["the control"] = preheat()
+        recs += run_phase("ours_control", [bench, "decode", "--model", model_bin, *decode_args], raw, log)
+        recs += run_phase("bandwidth_end", [bench, "bandwidth", "--mib", args.mib, "--reps", args.bandwidth_reps],
+                          raw, log)
+        if not args.no_cpu:
+            cpu_env = {**os.environ, "OMP_NUM_THREADS": str(args.cpu_threads)}
+            t0 = time.monotonic()
+            recs += run_phase("cpu_decode", [bench, "decode", "--backend", "cpu", "--model", model_bin, "--contexts",
+                                             args.cpu_contexts, "--steps", args.steps, "--reps", args.reps,
+                                             "--warmup", args.warmup, "--budget-s", args.cpu_budget_s],
+                              raw, log, env=cpu_env)
+            left = max(args.cpu_budget_s - (time.monotonic() - t0), 1e-6)
+            recs += run_phase("cpu_prefill", [bench, "prefill", "--backend", "cpu", "--model", model_bin,
+                                              "--lengths", args.cpu_lengths, "--reps", args.reps, "--budget-s",
+                                              f"{left:.3f}"], raw, log, env=cpu_env)
+        if not args.no_profilers:
+            profilers = run_profilers(bench, model_bin, args.profile_context, raw, log)
     finally:
+        sampler.stop()
         if converted is not None:
             converted.unlink(missing_ok=True)
 
-    recs = [json.loads(l) for l in jsonl.read_text().splitlines() if l.strip()]
-    bw = [bandwidth_row(r) for r in recs if r["mode"] == "bandwidth"][-1]
-    read_ceiling = bw["read_gbs"]["median"]
-    decodes = [r for r in recs if r["mode"] == "decode"]
-    n_main = len(args.contexts.split(","))
-    model_rec = decodes[0]
-    S = {
-        "meta": {"commit": commit, "date": date, "model": model_name, "gpu": smi_query(),
-                 "device": model_rec["device"], "peak_gbs": model_rec["device"]["peak_bandwidth_gbs"],
-                 "nvcc": model_rec["device"]["nvcc"], "weight_bytes": model_rec["model"]["weight_bytes"],
-                 "file_data_bytes": model_rec["model"]["file_data_bytes"],
-                 "kv_bytes_per_position": model_rec["model"]["kv_bytes_per_position"],
-                 "footprint_mib": model_rec["device_footprint_bytes"] / 2**20,
-                 "profile_compulsory_gb": compulsory_bytes(model_rec["model"], args.profile_context, 1) / 1e9,
-                 "settings": {k: v for k, v in vars(args).items() if k not in ("build", "raw_dir", "summary_dir")}},
-        "bandwidth": bw,
-        "decode": [decode_row(r, read_ceiling) for r in decodes[-(n_main + 1):-1]],
-        "decode_again": decode_row(decodes[-1], read_ceiling),
-        "prefill": [prefill_row(r) for r in recs if r["mode"] == "prefill"],
-        "breakdown": [breakdown_rows(r) for r in recs if r["mode"] == "breakdown"],
-        "profilers": profilers,
-        "clocks": clocks,
-    }
-    plain = {r["context"]: r["gpu_ms"]["median"] for r in S["decode"]}
-    for b in S["breakdown"]:  # the recorder's own cost: step time with it vs without it
-        b["no_recorder_step_gpu_ms"] = plain.get(b["context"])
-    S["meta"]["settings"] = {k: str(v) for k, v in S["meta"]["settings"].items()}
+    with open(raw / "records.jsonl", "w") as f:  # every record, tagged with its phase
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+    meta = {"commit": commit, "date": date, "model": model_name, "gpu": smi_query(), "profilers": profilers,
+            "conditions": {"env": env_seen, "preheats": preheats},
+            "settings": {k: str(v) for k, v in vars(args).items() if k not in ("build", "raw_dir", "summary_dir")}}
+    S = build_summary(recs, sampler.samples() if smi_csv.is_file() else [], meta)
     (summary_dir / "summary.json").write_text(json.dumps(S, indent=1) + "\n", encoding="utf-8")
     md = summary_md(S)
-    again = S["decode_again"]
-    md += (f"\nDrift check: decode at L = {again['context']} repeated at the end: GPU {fmt_range(again['gpu_ms'])} ms/token "
-           f"(first: {fmt_range(S['decode'][0]['gpu_ms'])}).\n")
     (summary_dir / "summary.md").write_text(md, encoding="utf-8")
     log(md)
     log(f"summary written to {summary_dir}")
