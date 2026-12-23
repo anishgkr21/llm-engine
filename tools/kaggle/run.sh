@@ -8,7 +8,7 @@
 #         which adds the slow CUDA tests (real-model GPU upload, D22).
 #   full  C++ tests and the whole pytest suite.
 #   bench Phase 2 benchmarks (D27, D28): needs LLM_CUDA=1. C++ tests, the HF baseline's venv
-#         (torch with CUDA), then bench/run_bench.py on Llama 3.2 1B instead of pytest. Raw
+#         (torch with CUDA), llama.cpp's llama-bench and an F32 GGUF, then bench/run_bench.py on Llama 3.2 1B instead of pytest. Raw
 #         records go to $LLM_OUT/bench_raw, the summary to $LLM_OUT/bench_results/<date>_<commit>
 #         (commit it as bench/results/...).
 #   Every real checkpoint must download in full mode and whenever LLM_CUDA=1.
@@ -224,10 +224,48 @@ if [ "$MODE" = bench ]; then
     HF_PY="$dir/bin/python"
     HF_LABEL="torch 2.15.0+cu132 in its own venv"
   }
+  # The llama.cpp baseline (D28): llama-bench at the pinned tag, built for sm_75 only, and an
+  # F32 GGUF of the pinned Llama snapshot, converted in a venv from the tag's own requirements
+  # (they pin transformers 4.57.6, ours is 5.27.1). A failure skips the llama.cpp rows.
+  LLAMACPP_TAG=b13665 LLAMACPP_COMMIT=868803eb50d0c014f8c68a6ab94a877e90920416  # bench/llamacpp.py too
+  LLAMA_BENCH="" LLAMA_GGUF=""
+  setup_llamacpp() {
+    local src="$WORK/llama.cpp" gv="$WORK/venv-gguf" gguf="$WORK/llama-3.2-1b-f32.gguf" snap head
+    if [ ! -d "$src/.git" ]; then
+      timed git clone -q --depth 1 --branch "$LLAMACPP_TAG" https://github.com/ggml-org/llama.cpp "$src" || return 1
+    fi
+    head="$(git -C "$src" rev-parse HEAD)"
+    if [ "$head" != "$LLAMACPP_COMMIT" ]; then
+      echo "llama.cpp is at $head, not the pinned $LLAMACPP_COMMIT"; return 1
+    fi
+    timed cmake -S "$src" -B "$src/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
+      -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF \
+      -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF > "$WORK/llamacpp_configure.log" 2>&1 ||
+      { tail -30 "$WORK/llamacpp_configure.log"; return 1; }
+    timed cmake --build "$src/build" --target llama-bench > "$WORK/llamacpp_build.log" 2>&1 ||
+      { tail -30 "$WORK/llamacpp_build.log"; return 1; }
+    "$src/build/bin/llama-bench" --help > /dev/null 2>&1 || { echo "llama-bench does not run"; return 1; }
+    if ! [ -x "$gv/bin/python" ] || ! "$gv/bin/python" -c "import gguf, transformers" 2>/dev/null; then
+      venv_with_pip "$gv" &&
+        timed "$gv/bin/python" -m pip install -q -r "$src/requirements/requirements-convert_hf_to_gguf.txt" &&
+        timed "$gv/bin/python" -m pip install -q "$src/gguf-py" || return 1
+    fi
+    snap="$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from helpers import hf_snapshot; print(hf_snapshot("meta-llama/Llama-3.2-1B"))' "$REPO/tests/python")" || return 1
+    if [ ! -f "$gguf" ]; then
+      timed "$gv/bin/python" "$src/convert_hf_to_gguf.py" "$snap" --outtype f32 --outfile "$gguf" \
+        > "$WORK/llamacpp_convert.log" 2>&1 || { tail -30 "$WORK/llamacpp_convert.log"; rm -f "$gguf"; return 1; }
+    fi
+    ls -l "$gguf"
+    LLAMA_BENCH="$src/build/bin/llama-bench" LLAMA_GGUF="$gguf"
+  }
+
   step "HF baseline venv (D28)"
   setup_hf_venv
+  step "llama.cpp $LLAMACPP_TAG: build llama-bench and convert an F32 GGUF (D28)"
+  setup_llamacpp || echo "llama.cpp setup failed: the llama.cpp baseline is skipped"
   BASELINE_ARGS=()
   [ -n "$HF_PY" ] && BASELINE_ARGS+=(--hf-python "$HF_PY" --hf-env-label "$HF_LABEL")
+  [ -n "$LLAMA_BENCH" ] && BASELINE_ARGS+=(--llamacpp-bench "$LLAMA_BENCH" --llamacpp-gguf "$LLAMA_GGUF")
 
   step "Benchmarks (D27, D28): bench/run_bench.py on Llama 3.2 1B"
   RESULTS="$LLM_OUT/bench_results/$(date -u +%Y-%m-%d)_$(git -C "$REPO" rev-parse --short=7 HEAD)"
@@ -237,6 +275,11 @@ if [ "$MODE" = bench ]; then
     --raw-dir "$LLM_OUT/bench_raw" --summary-dir "$RESULTS" ${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}
   STATUS=$?
   set -e
+  rm -f "$WORK/llama-3.2-1b-f32.gguf"
+  mkdir -p "$LLM_OUT/bench_raw"
+  for f in "$WORK"/llamacpp_*.log; do
+    if [ -f "$f" ]; then cp "$f" "$LLM_OUT/bench_raw/" || true; fi
+  done
   step "Collect reports into $LLM_OUT"
   rm -rf "$LLM_OUT/reports"
   cp -r "$REPO/build/reports" "$LLM_OUT/reports"

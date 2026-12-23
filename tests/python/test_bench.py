@@ -23,6 +23,7 @@ from helpers import make_checkpoint
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "bench"))
 import clocks  # noqa: E402
+import llamacpp  # noqa: E402
 import run_bench as rb  # noqa: E402
 
 LLAMA_MODEL = {"weight_bytes": 4_943_265_792, "kv_bytes_per_position": 65_536}
@@ -322,6 +323,70 @@ def test_cpu_backend_time_budget(tiny_bin, tmp_path):
     assert recs[-1].get("skipped") == "time budget"
     for x in recs:
         assert x.get("skipped") == "time budget" or (x["budget_hit"] and 1 <= x["reps"] < 50)
+
+
+# ---------------------------------------------------------------- llama.cpp (fast)
+
+def llama_bench_json(tests: list[dict]) -> str:
+    """Output in llama-bench's json_printer format (tag b13665): an array, 4-space fields."""
+    blocks = []
+    for t in tests:
+        fields = "".join(f'    "{k}": {json.dumps(v)},\n' for k, v in t.items() if k != "samples_ns")
+        ts = [t["n_gen"] or t["n_prompt"]] * len(t["samples_ns"])
+        blocks.append("  {\n" + fields + f'    "samples_ns": [ {", ".join(map(str, t["samples_ns"]))} ],\n'
+                      f'    "samples_ts": [ {", ".join(map(str, ts))} ]\n  }}')
+    return "[\n" + ",\n".join(blocks) + "\n]\n"
+
+
+def lb_test(n_prompt=0, n_gen=0, n_depth=0, samples=(1, 2), fa="false"):
+    return {"build_commit": "868803e", "build_number": 13665, "gpu_info": "Tesla T4", "backends": "CUDA",
+            "type_k": "f32", "type_v": "f32", "n_gpu_layers": 99, "split_mode": "none", "flash_attn": fa,
+            "n_batch": 2048, "n_ubatch": 512, "n_prompt": n_prompt, "n_gen": n_gen, "n_depth": n_depth,
+            "avg_ns": 1, "samples_ns": list(samples)}
+
+
+def test_llamacpp_parse_and_records():
+    tests = llamacpp.parse_json("warmup noise\n" + llama_bench_json([lb_test(n_gen=32, n_depth=128,
+                                                                               samples=(704_000_000, 640_000_000))]))
+    rec = llamacpp.to_record(tests[0], [T0, T0 + 5], "llamacpp")
+    assert (rec["mode"], rec["context"], rec["steps"], rec["reps"]) == ("decode", 128, 32, 2)
+    assert rec["wall_ms"] == [[22.0], [20.0]] and rec["windows"] == [[T0, T0 + 5]]
+    assert rec["llamacpp"]["type_k"] == "f32" and "gpu_ms" not in rec
+    p = llamacpp.to_record(lb_test(n_prompt=16, samples=(230_000_000,)), [T0, T0 + 1], "llamacpp")
+    assert (p["mode"], p["length"], p["wall_ms"]) == ("prefill", 16, [230.0])
+    cmd = llamacpp.bench_cmd("lb", "m.gguf", n_gen=32, depth=512, fa=1)
+    for flag, v in (("-ngl", "99"), ("-sm", "none"), ("-mg", "0"), ("-ctk", "f32"), ("-ctv", "f32"), ("-fa", "1"),
+                    ("-d", "512"), ("-n", "32"), ("-p", "0"), ("-o", "json")):
+        assert cmd[cmd.index(flag) + 1] == v, flag
+
+
+def fake_llama_bench(fa_ok: bool):
+    def run(cmd, **kw):
+        a = dict(zip(cmd[1::2], cmd[2::2]))
+        if a["-fa"] == "1" and not fa_ok:
+            return subprocess.CompletedProcess(cmd, 1, "", "llama_context: flash_attn requires f16 K/V\nerror: failed")
+        t = lb_test(n_prompt=int(a["-p"]), n_gen=int(a["-n"]), n_depth=int(a["-d"]), samples=(64_000_000,) * 5,
+                    fa="true" if a["-fa"] == "1" else "false")
+        return subprocess.CompletedProcess(cmd, 0, llama_bench_json([t]), "flash_attn = " + a["-fa"])
+    return run
+
+
+@pytest.mark.parametrize("fa_ok", [False, True])
+def test_llamacpp_run_rows(tmp_path, monkeypatch, fa_ok):
+    monkeypatch.setattr(llamacpp.subprocess, "run", fake_llama_bench(fa_ok))
+    out = tmp_path / "l.jsonl"
+    llamacpp.run_rows("lb", "m.gguf", [128, 512], [16], 32, 5, tmp_path, lambda *p: None, out)
+    env, *rows = records(out)
+    assert env["mode"] == "llamacpp_env" and env["tag"] == llamacpp.PIN_TAG
+    assert [(r["system"], r["mode"], r.get("context", r.get("length"))) for r in rows] == \
+        [("llamacpp", "prefill", 16), ("llamacpp", "decode", 128), ("llamacpp", "decode", 512)] + \
+        ([("llamacpp-fa", "decode", 128), ("llamacpp-fa", "decode", 512)] if fa_ok else [])
+    if fa_ok:
+        assert env["flash_attention_row"] == "ok"
+    else:
+        assert env["flash_attention_row"].startswith("not supported with an f32 KV cache (exit 1: error: failed")
+        assert "llama_context: flash_attn requires f16 K/V" in env["flash_attention_log"]
+    assert (tmp_path / "llamacpp_gen_d128.log").is_file()
 
 
 @pytest.fixture(scope="module")

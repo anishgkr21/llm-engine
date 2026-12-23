@@ -7,7 +7,8 @@ clocks, power and energy taken from the nvidia-smi samples inside its timed wind
   (one command line)
 
 Order (D28): pre-heat, bandwidth, ours (decode, prefill, breakdown), HF (bench/hf_bench.py in
-its own venv, given by --hf-python; it pre-heats after loading its model), pre-heat, ours again
+its own venv, given by --hf-python; it pre-heats after loading its model), pre-heat, llama.cpp
+(bench/llamacpp.py; --llamacpp-bench and --llamacpp-gguf), pre-heat, ours again
 (decode at every context: the control), bandwidth again, the CPU engine, then nsys/ncu.
 A baseline that fails is logged and recorded; the session continues.
 Every GPU program runs with CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=0.
@@ -47,7 +48,8 @@ import clocks  # noqa: E402
 MATMUL_OPS = ("q", "k", "v", "o_proj", "gate", "up", "down", "lm_head")
 # Table labels and order of the systems (D28).
 SYSTEMS = {"ours": "ours (GPU)", "ours-control": "ours (GPU), control at the end",
-           "hf": "HF transformers (sdpa, DynamicCache)", "cpu": "ours (CPU)"}
+           "hf": "HF transformers (sdpa, DynamicCache)", "llamacpp": "llama.cpp F32 (f32 KV, FA off)",
+           "llamacpp-fa": "llama.cpp F32 (f32 KV, FA on)", "cpu": "ours (CPU)"}
 
 
 # ---------------------------------------------------------------- statistics (pure)
@@ -587,6 +589,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--hf-python", type=Path, help="the HF venv's python; without it, no HF rows")
     ap.add_argument("--hf-env-label", default="", help="which torch the HF venv has (run.sh says)")
     ap.add_argument("--hf-snapshot", type=Path, help="HF snapshot directory (default: the pinned --repo)")
+    ap.add_argument("--llamacpp-bench", type=Path, help="llama-bench; with --llamacpp-gguf, the llama.cpp rows")
+    ap.add_argument("--llamacpp-gguf", type=Path, help="the F32 GGUF of --repo")
     ap.add_argument("--no-profilers", action="store_true")
     return ap.parse_args(argv)
 
@@ -652,6 +656,14 @@ def main(argv: list[str]) -> int:
                                         "--env-label", args.hf_env_label], raw, log, baselines)
         else:
             baselines["hf"] = "not run (no --hf-python)"
+        if args.llamacpp_bench and args.llamacpp_gguf:
+            preheats[label("llamacpp")] = preheat()
+            recs += run_baseline("llamacpp", [sys.executable, REPO / "bench" / "llamacpp.py", "--bench",
+                                              args.llamacpp_bench, "--gguf", args.llamacpp_gguf, "--raw-dir", raw,
+                                              "--contexts", args.contexts, "--lengths", args.lengths, "--steps",
+                                              args.steps, "--reps", args.reps], raw, log, baselines)
+        else:
+            baselines["llamacpp"] = "not run (no --llamacpp-bench / --llamacpp-gguf)"
         preheats["the control"] = preheat()
         recs += run_phase("ours_control", [bench, "decode", "--model", model_bin, *decode_args], raw, log)
         recs += run_phase("bandwidth_end", [bench, "bandwidth", "--mib", args.mib, "--reps", args.bandwidth_reps],
