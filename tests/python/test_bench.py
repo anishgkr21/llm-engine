@@ -324,6 +324,57 @@ def test_cpu_backend_time_budget(tiny_bin, tmp_path):
         assert x.get("skipped") == "time budget" or (x["budget_hit"] and 1 <= x["reps"] < 50)
 
 
+@pytest.fixture(scope="module")
+def tiny_hf(tmp_path_factory):
+    """The tiny checkpoint as HF files, and its model.bin, from the same random weights."""
+    d = tmp_path_factory.mktemp("bench_tiny_hf")
+    snap = make_checkpoint(d / "hf")
+    # One shard and no index: from_pretrained looks for model.safetensors (convert reads any name).
+    (snap / "model-00000-of-00001.safetensors").rename(snap / "model.safetensors")
+    convert.convert(snap, d / "model.bin", log=None)
+    return snap, d / "model.bin"
+
+
+def test_hf_bench_records_on_the_cpu(tiny_hf, tmp_path, ops):
+    # The whole hf_bench path except CUDA events, with the main venv's CPU torch (D28).
+    snap, model_bin = tiny_hf
+    out = tmp_path / "hf.jsonl"
+    r = subprocess.run([sys.executable, str(REPO / "bench" / "hf_bench.py"), "--device", "cpu", "--snapshot", str(snap),
+                        "--out", str(out), "--contexts", "4,16", "--lengths", "1,5", "--steps", "3", "--reps", "2",
+                        "--warmup", "1", "--env-label", "test"], capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stdout + r.stderr
+    env, d4, d16, p1, p5 = records(out)
+    assert (env["mode"], env["system"], env["env_label"], env["preheat"]) == ("hf_env", "hf", "test", None)
+    assert env["allow_tf32_matmul"] is False and env["transformers"]
+    for d, ctx in ((d4, 4), (d16, 16)):
+        assert (d["mode"], d["system"], d["context"], d["reps"]) == ("decode", "hf", ctx, 2)
+        assert "gpu_ms" not in d and [len(w) for w in d["wall_ms"]] == [3, 3] and len(d["windows"]) == 2
+        # HF's greedy ids equal our CPU engine's on the same weights and prompt.
+        with Model(ops, model_bin, max_seq=64) as m:
+            want, _, _ = m.generate_greedy(prompt_ids(ctx, m.config.vocab_size), 4)
+        assert d["tokens"] == want
+    assert (p1["length"], p5["length"], len(p5["wall_ms"]), len(p5["windows"])) == (1, 5, 2, 2)
+
+
+def test_summary_with_an_hf_baseline():
+    recs, smp = synthetic_session()
+    hf = {"mode": "decode", "system": "hf", "context": 128, "steps": 2, "reps": 1, "gpu_ms": [[30.0, 30.0]],
+          "wall_ms": [[31.0, 31.0]], "windows": [[T0 + 40.2, T0 + 40.8]], "tokens": [5, 9, 7],
+          "phase": "baseline_decode"}
+    env = {"mode": "hf_env", "system": "hf", "torch": "2.15.0+cu132", "env_label": "cu132 venv",
+           "preheat": {"status": "steady", "seconds": 91.0}, "phase": "hf_env"}
+    S = rb.build_summary(recs + [hf, env], smp, {"commit": "c", "date": "d", "model": "m", "gpu": {},
+                                                 "baselines": {"hf": "ok"}, "conditions": {"env": {}, "preheats": {}}})
+    row = next(r for r in S["decode"] if r["system"] == "hf")
+    assert row["achieved_gbs_gpu"] == pytest.approx(rb.compulsory_bytes(LLAMA_MODEL, 128, 2) / 30.0e-3 / 1e9)
+    assert S["ids"] == [{"system": "hf", "context": 128, "n": 3, "first_difference": 1}]
+    assert S["baselines"]["env"]["hf"]["torch"] == "2.15.0+cu132"
+    assert S["conditions"]["preheats"]["HF transformers (sdpa, DynamicCache)"]["seconds"] == 91.0
+    md = rb.summary_md(S)
+    assert "## Baselines" in md and "HF transformers (sdpa, DynamicCache): ok" in md
+    assert "first difference at id 1 of 3" in md
+
+
 def test_cpu_backend_refuses_gpu_only_modes(tiny_bin, tmp_path):
     for mode in ("breakdown", "profile", "heat"):
         r = run_cpu_bench(mode, "--model", tiny_bin, "--out", tmp_path / "x.jsonl")

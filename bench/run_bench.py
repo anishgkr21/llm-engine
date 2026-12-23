@@ -6,8 +6,10 @@ clocks, power and energy taken from the nvidia-smi samples inside its timed wind
                             [--summary-dir bench/results/<date>_<commit>] [--build build]
   (one command line)
 
-Order (D28): pre-heat, bandwidth, ours (decode, prefill, breakdown), pre-heat, ours again
+Order (D28): pre-heat, bandwidth, ours (decode, prefill, breakdown), HF (bench/hf_bench.py in
+its own venv, given by --hf-python; it pre-heats after loading its model), pre-heat, ours again
 (decode at every context: the control), bandwidth again, the CPU engine, then nsys/ncu.
+A baseline that fails is logged and recorded; the session continues.
 Every GPU program runs with CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES=0.
 
 Outputs:
@@ -44,7 +46,8 @@ import clocks  # noqa: E402
 
 MATMUL_OPS = ("q", "k", "v", "o_proj", "gate", "up", "down", "lm_head")
 # Table labels and order of the systems (D28).
-SYSTEMS = {"ours": "ours (GPU)", "ours-control": "ours (GPU), control at the end", "cpu": "ours (CPU)"}
+SYSTEMS = {"ours": "ours (GPU)", "ours-control": "ours (GPU), control at the end",
+           "hf": "HF transformers (sdpa, DynamicCache)", "cpu": "ours (CPU)"}
 
 
 # ---------------------------------------------------------------- statistics (pure)
@@ -234,6 +237,10 @@ def build_summary(recs: list[dict], samples: list[dict], meta: dict) -> dict:
         if r["system"] not in ("ours", "ours-control") and r.get("tokens") and r["context"] in plain:
             ids.append({"system": r["system"], "context": r["context"], "n": len(r["tokens"]),
                         "first_difference": first_difference(plain[r["context"]]["tokens"], r["tokens"])})
+    preheats = dict(meta.get("conditions", {}).get("preheats", {}))
+    for r in recs:  # a baseline that pre-heats itself reports it in its environment record
+        if str(r.get("phase", "")).endswith("_env") and r.get("preheat"):
+            preheats[label(r["system"])] = r["preheat"]
     end_t = max((w[1] for r in gpu_rows for w in r["windows"]), default=None)
     start_t = min((w[0] for r in gpu_rows for w in r["windows"]), default=None)
     other = [s for s in clocks.busy(samples, 1) if start_t is not None and start_t <= s["t"] <= end_t]
@@ -244,7 +251,10 @@ def build_summary(recs: list[dict], samples: list[dict], meta: dict) -> dict:
                  "footprint_mib": model_rec["device_footprint_bytes"] / 2**20,
                  "cpu_host": next((r["host"] for r in by_phase(recs, "cpu_decode") + by_phase(recs, "cpu_prefill")
                                    if "host" in r), None)},
-        "conditions": {**meta.get("conditions", {}), "steady_state_sm_mhz": steady,
+        "baselines": {"status": meta.get("baselines", {}),
+                      "env": {r["system"]: {k: v for k, v in r.items() if k not in ("phase", "mode")}
+                              for r in recs if str(r.get("phase", "")).endswith("_env")}},
+        "conditions": {**meta.get("conditions", {}), "preheats": preheats, "steady_state_sm_mhz": steady,
                        "samples": len(samples), "gpu1_busy_samples_during_gpu_rows": len(other)},
         "bandwidth": bw, "decode": decode, "prefill": prefill, "breakdown": breakdown, "drift": drift, "ids": ids,
         "cpu_decode": cpu_decode, "cpu_prefill": cpu_prefill, "profilers": meta.get("profilers", {}),
@@ -307,6 +317,14 @@ def summary_md(S: dict) -> str:
                     f"previous 10 s {fmt(p.get('sm_prev_10s_mhz'), 0)} MHz)" if "seconds" in p else ""))
     L += ["- clock columns: median SM MHz and mean power (W) of GPU 0's busy samples (utilization ≥ 50%) inside the "
           "row's timed windows; energy = mean power × median wall time, an estimate from sampled power", ""]
+    bl = S.get("baselines", {})
+    if bl.get("status"):
+        L += ["## Baselines", ""]
+        for name, st in bl["status"].items():
+            e = bl.get("env", {}).get(name, {})
+            extra = {k: v for k, v in e.items() if k not in ("system", "preheat")}
+            L.append(f"- {label(name)}: {st}" + (f"; {extra}" if extra else ""))
+        L.append("")
     if S["bandwidth"]:
         L += ["## Bandwidth ceiling", "",
               "| When | Read-only kernel GB/s | % of peak | Copy (read + write) GB/s | % of peak | SM MHz | W | Samples | Flag |",
@@ -464,6 +482,22 @@ def run_phase(phase: str, cmd: list, raw: Path, log: Log, env: dict | None = Non
     return recs
 
 
+def run_baseline(name: str, cmd: list, raw: Path, log: Log, status: dict) -> list[dict]:
+    """A baseline's program: its decode and prefill records become baseline_decode and
+    baseline_prefill rows; other records (its environment) keep the phase <name>_env.
+    A failure is logged and recorded in status, never fatal (D28)."""
+    try:
+        recs = run_phase(name, cmd, raw, log)
+    except Exception as e:  # noqa: BLE001 - any failure of a baseline is reported, not raised
+        log(f"{name}: failed: {e}")
+        status[name] = f"failed: {e}"
+        return []
+    for r in recs:
+        r["phase"] = {"decode": "baseline_decode", "prefill": "baseline_prefill"}.get(r.get("mode"), f"{name}_env")
+    status[name] = "ok"
+    return recs
+
+
 def run_profilers(bench: Path, model_bin: Path, context: int, raw: Path, log: Log) -> dict:
     """nsys and ncu on one decode step (llm_bench profile). Missing tools or a counter
     permission error are logged and recorded, never fatal (D27)."""
@@ -550,6 +584,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--cpu-budget-s", type=float, default=2700.0)
     ap.add_argument("--cpu-threads", type=int, default=os.cpu_count() or 1, help="OMP_NUM_THREADS (default: nproc)")
     ap.add_argument("--no-cpu", action="store_true")
+    ap.add_argument("--hf-python", type=Path, help="the HF venv's python; without it, no HF rows")
+    ap.add_argument("--hf-env-label", default="", help="which torch the HF venv has (run.sh says)")
+    ap.add_argument("--hf-snapshot", type=Path, help="HF snapshot directory (default: the pinned --repo)")
     ap.add_argument("--no-profilers", action="store_true")
     return ap.parse_args(argv)
 
@@ -591,7 +628,7 @@ def main(argv: list[str]) -> int:
             "--out", raw / "heat.jsonl"]
     preheat = lambda: clocks.preheat(heat, smi_csv, args.preheat_min_s, args.preheat_max_s, log)  # noqa: E731
     decode_args = ["--contexts", args.contexts, "--steps", args.steps, "--reps", args.reps, "--warmup", args.warmup]
-    recs, preheats, profilers = [], {}, {}
+    recs, preheats, profilers, baselines = [], {}, {}, {}
     try:
         preheats["ours"] = preheat()
         recs += run_phase("bandwidth_start", [bench, "bandwidth", "--mib", args.mib, "--reps", args.bandwidth_reps],
@@ -602,6 +639,19 @@ def main(argv: list[str]) -> int:
         recs += run_phase("ours_breakdown", [bench, "breakdown", "--model", model_bin, "--contexts",
                                              args.breakdown_contexts, "--steps", args.breakdown_steps, "--reps",
                                              args.reps, "--warmup", args.warmup], raw, log)
+        if args.hf_python:
+            snap = args.hf_snapshot
+            if snap is None:
+                from helpers import hf_snapshot
+                snap = hf_snapshot(args.repo)
+            recs += run_baseline("hf", [args.hf_python, REPO / "bench" / "hf_bench.py", "--snapshot", snap,
+                                        "--contexts", args.contexts, "--lengths", args.lengths, "--steps", args.steps,
+                                        "--reps", args.reps, "--warmup", args.warmup, "--heat-cmd",
+                                        json.dumps([str(c) for c in heat]), "--smi-csv", smi_csv,
+                                        "--preheat-min-s", args.preheat_min_s, "--preheat-max-s", args.preheat_max_s,
+                                        "--env-label", args.hf_env_label], raw, log, baselines)
+        else:
+            baselines["hf"] = "not run (no --hf-python)"
         preheats["the control"] = preheat()
         recs += run_phase("ours_control", [bench, "decode", "--model", model_bin, *decode_args], raw, log)
         recs += run_phase("bandwidth_end", [bench, "bandwidth", "--mib", args.mib, "--reps", args.bandwidth_reps],
@@ -628,7 +678,7 @@ def main(argv: list[str]) -> int:
         for r in recs:
             f.write(json.dumps(r) + "\n")
     meta = {"commit": commit, "date": date, "model": model_name, "gpu": smi_query(), "profilers": profilers,
-            "conditions": {"env": env_seen, "preheats": preheats},
+            "conditions": {"env": env_seen, "preheats": preheats}, "baselines": baselines,
             "settings": {k: str(v) for k, v in vars(args).items() if k not in ("build", "raw_dir", "summary_dir")}}
     S = build_summary(recs, sampler.samples() if smi_csv.is_file() else [], meta)
     (summary_dir / "summary.json").write_text(json.dumps(S, indent=1) + "\n", encoding="utf-8")

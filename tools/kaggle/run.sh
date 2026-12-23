@@ -7,9 +7,10 @@
 #   fast  C++ tests and `pytest -m "not slow"`; with LLM_CUDA=1, `-m "not slow or cuda"`,
 #         which adds the slow CUDA tests (real-model GPU upload, D22).
 #   full  C++ tests and the whole pytest suite.
-#   bench Phase 2 benchmarks (D27): needs LLM_CUDA=1. C++ tests, then bench/run_bench.py on
-#         Llama 3.2 1B instead of pytest. Raw records go to $LLM_OUT/bench_raw, the
-#         summary to $LLM_OUT/bench_results/<date>_<commit> (commit it as bench/results/...).
+#   bench Phase 2 benchmarks (D27, D28): needs LLM_CUDA=1. C++ tests, the HF baseline's venv
+#         (torch with CUDA), then bench/run_bench.py on Llama 3.2 1B instead of pytest. Raw
+#         records go to $LLM_OUT/bench_raw, the summary to $LLM_OUT/bench_results/<date>_<commit>
+#         (commit it as bench/results/...).
 #   Every real checkpoint must download in full mode and whenever LLM_CUDA=1.
 #
 # Environment:
@@ -53,10 +54,12 @@ exec > >(tee -a "$LOG") 2>&1
 
 step() { echo; echo "=== $(date -u +%H:%M:%S) $*"; }
 # Runs a command and logs its wall time, so a slow setup step can be attributed.
+# Keeps the command's exit status, so `if timed ...` and set -e still see failures.
 timed() {
-  local t0=$SECONDS
-  "$@"
+  local t0=$SECONDS rc=0
+  "$@" || rc=$?
   echo "    [$((SECONDS - t0)) s] ${*:1:6}"
+  return $rc
 }
 
 step "llm-engine $(git -C "$REPO" rev-parse HEAD), mode $MODE, LLM_CUDA=$LLM_CUDA"
@@ -180,12 +183,58 @@ else
 fi
 
 if [ "$MODE" = bench ]; then
-  step "Benchmarks (D27): bench/run_bench.py on Llama 3.2 1B"
+  # One GPU for every benchmarked program, and CUDA's device 0 is nvidia-smi's index 0 (D28).
+  export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
+
+  # The HF baseline's venv (D28): torch 2.15.0+cu132 under a 15-minute install limit, then
+  # bench/hf_bench.py --check (CUDA visible, built for sm_75, a matmul matches the CPU).
+  # Fallback: a venv on the notebook's own interpreter with its preinstalled torch.
+  venv_with_pip() {  # venv_with_pip DIR [python -m venv flags]
+    local dir="$1"; shift
+    rm -rf "$dir"
+    if "$PYTHON" -m venv "$@" "$dir" && "$dir/bin/python" -m pip --version >/dev/null 2>&1; then return 0; fi
+    rm -rf "$dir"
+    "$PYTHON" -m venv --without-pip "$@" "$dir" &&
+      "$PYTHON" -m pip --python "$dir/bin/python" install -q "pip==$PIP_VERSION"
+  }
+  HF_PY="" HF_LABEL=""
+  setup_hf_venv() {
+    local dir="$WORK/venv-hf"
+    if [ -x "$dir/bin/python" ] && "$dir/bin/python" "$REPO/bench/hf_bench.py" --check; then
+      echo "reusing $dir"
+    elif ! { venv_with_pip "$dir" &&
+             timed timeout 900 "$dir/bin/python" -m pip install -q torch==2.15.0 \
+               --index-url https://download.pytorch.org/whl/cu132 &&
+             timed "$dir/bin/python" -m pip install -q transformers==5.27.1 safetensors==0.8.0 \
+               huggingface_hub==2.7.0 numpy==2.5.5 &&
+             "$dir/bin/python" "$REPO/bench/hf_bench.py" --check; }; then
+      echo "torch 2.15.0+cu132 failed, timed out or did not pass the check; falling back to the" \
+           "notebook's preinstalled torch"
+      dir="$WORK/venv-hf-kaggle"
+      if venv_with_pip "$dir" --system-site-packages &&
+         timed "$dir/bin/python" -m pip install -q transformers==5.27.1 &&
+         "$dir/bin/python" "$REPO/bench/hf_bench.py" --check; then
+        HF_PY="$dir/bin/python"
+        HF_LABEL="the notebook's preinstalled torch (fallback)"
+      else
+        echo "no working CUDA torch: the HF baseline is skipped"
+      fi
+      return 0
+    fi
+    HF_PY="$dir/bin/python"
+    HF_LABEL="torch 2.15.0+cu132 in its own venv"
+  }
+  step "HF baseline venv (D28)"
+  setup_hf_venv
+  BASELINE_ARGS=()
+  [ -n "$HF_PY" ] && BASELINE_ARGS+=(--hf-python "$HF_PY" --hf-env-label "$HF_LABEL")
+
+  step "Benchmarks (D27, D28): bench/run_bench.py on Llama 3.2 1B"
   RESULTS="$LLM_OUT/bench_results/$(date -u +%Y-%m-%d)_$(git -C "$REPO" rev-parse --short=7 HEAD)"
   rm -rf "$LLM_OUT/bench_raw" "$RESULTS"
   set +e
   "$PY" "$REPO/bench/run_bench.py" --build "$REPO/build" --repo meta-llama/Llama-3.2-1B \
-    --raw-dir "$LLM_OUT/bench_raw" --summary-dir "$RESULTS"
+    --raw-dir "$LLM_OUT/bench_raw" --summary-dir "$RESULTS" ${BASELINE_ARGS[@]+"${BASELINE_ARGS[@]}"}
   STATUS=$?
   set -e
   step "Collect reports into $LLM_OUT"
