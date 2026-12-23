@@ -17,7 +17,8 @@ Outputs:
   raw-dir/      every program's JSON lines (all raw timings), smi.csv (nvidia-smi every 200 ms,
                 all GPUs, the whole session), nsys/ncu reports, run_bench.log. Kept with the run
                 (kaggle_runs/), not committed.
-  summary-dir/  summary.json and summary.md: the tables docs/RESULTS.md quotes. Committed.
+  summary-dir/  summary.json and summary.md: the tables docs/RESULTS.md quotes; the PNG plots
+                (bench/plot.py). Committed.
 
 Statistics (D27): per repetition the median step, then the median of those medians, min-max
 and the coefficient of variation. Tokens/s = 1000 / median wall ms per token. Achieved
@@ -697,6 +698,12 @@ def main(argv: list[str]) -> int:
     md = summary_md(S)
     (summary_dir / "summary.md").write_text(md, encoding="utf-8")
     log(md)
+    try:
+        import plot
+        for path in plot.plot_all(summary_dir / "summary.json"):
+            log(f"plot: {path}")
+    except Exception as e:  # noqa: BLE001 - the tables stand without the plots
+        log(f"plots failed: {e!r}")
     log(f"summary written to {summary_dir}")
     return 0
 

@@ -15,3 +15,4 @@ transformers==5.27.1  # reference model + tokenizer for tests (tests/python/hf_r
 scipy==1.18.1  # statistical tests of the sampler (tests/python/test_philox.py)
 cmake==4.5.1  # build tool, installed into .venv so the build does not depend on a system CMake
 ninja==1.13.2  # build tool (CMake generator)
+matplotlib==3.11.2  # benchmark plots (bench/plot.py)

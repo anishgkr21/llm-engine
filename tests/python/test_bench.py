@@ -325,6 +325,20 @@ def test_cpu_backend_time_budget(tiny_bin, tmp_path):
         assert x.get("skipped") == "time budget" or (x["budget_hit"] and 1 <= x["reps"] < 50)
 
 
+def test_plots_from_a_summary(tmp_path):
+    import plot
+    recs, smp = synthetic_session()
+    hf = {"mode": "decode", "system": "hf", "context": 128, "steps": 2, "reps": 1, "gpu_ms": [[30.0, 30.0]],
+          "wall_ms": [[31.0, 31.0]], "windows": [[T0 + 40.2, T0 + 40.8]], "tokens": [5, 9, 7],
+          "phase": "baseline_decode"}
+    S = rb.build_summary(recs + [hf], smp, {"commit": "c" * 40, "date": "d", "model": "m", "gpu": {},
+                                            "conditions": {"env": {}, "preheats": {}}})
+    (tmp_path / "summary.json").write_text(json.dumps(S))
+    made = plot.plot_all(tmp_path / "summary.json")
+    assert [p.name for p in made] == ["decode_tokens_per_s.png", "decode_bandwidth.png", "ttft.png", "breakdown.png"]
+    assert all(p.stat().st_size > 10_000 for p in made)
+
+
 # ---------------------------------------------------------------- llama.cpp (fast)
 
 def llama_bench_json(tests: list[dict]) -> str:
