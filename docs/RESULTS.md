@@ -317,6 +317,8 @@ The seed 2 text is factually wrong ("French Community of Belgium and ... of the 
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 18) | 23 run, 0 failed; 0 errors, 0 bytes leaked | D25 | 2026-12-21, `c680dda` |
 | `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 19) | 262 passed, 3 skipped, 0 failed, 71 deselected, in 781.42 s | D26 | 2026-12-22, `97e0fe6` |
 | `run_cuda_tests` under `compute-sanitizer` memcheck (section 19) | 24 run, 0 failed; 0 errors, 0 bytes leaked | D26 | 2026-12-22, `97e0fe6` |
+| `-m "not slow or cuda"` on a Kaggle T4, `LLM_CUDA=1` (section 20) | 274 passed, 0 skipped, 0 failed, 71 deselected, in 774.65 s | D27 | 2026-12-22, `22e71f0` |
+| `run_cuda_tests` under `compute-sanitizer` memcheck (section 20) | 24 run, 0 failed; 0 errors, 0 bytes leaked | D27 | 2026-12-22, `22e71f0` |
 
 These timings describe the test suite, not the engine's speed. About 17 minutes of the `a6e3ae6` full run was one test, Llama's prefill-then-decode check. The cause is suspected to be memory pressure, but is unconfirmed (D17). Compare the full-run times with that in mind.
 
@@ -858,12 +860,95 @@ The GPU (fp32 sums) and the CPU (double sums, D11) differ by at most 6.2e-07 of 
 
 **Other:** the weight upload at load time took 1.081 s for Llama (4.57 GB/s) and 0.943 s for TinyLlama, from pageable memory; this is not a bandwidth benchmark. No forward-pass or generation speed was measured.
 
+## 20. CUDA: Kaggle T4 sessions at `22e71f0` (17a: the first GPU benchmark)
+
+Two runs at **`22e71f0`** on 2026-12-22, in one Kaggle session: `run.sh fast` (18:28:19 UTC, `run_20261222T182819Z_fast.log`), then `run.sh bench` (18:47:51 UTC, `run_20261222T184751Z_bench.log`). Everything is in `kaggle_runs/2026-12-22_22e71f0_fast/` and `kaggle_runs/2026-12-22_22e71f0_bench/` (git-ignored). The benchmark's `summary.json` and `summary.md`, written by `bench/run_bench.py` from the `llm_bench` records, are committed in `bench/results/2026-12-22_22e71f0/`. *Machine:* as in section 13 (2× Tesla T4, driver 580.178.04, nvcc 13.0.88, power limit 70 W, max clocks 1590 MHz SM and 5001 MHz memory; only GPU 0 was used). The model is Llama 3.2 1B, fp32 (D2, D27).
+
+**The test run (17a's first nvcc build).**
+
+| Result | Value |
+|---|---|
+| Build | fresh configure; 46/46 targets, no warnings; OpenMP 4.5 found |
+| CTest | `unit_tests`, `cuda_tests` passed |
+| `run_cuda_tests` under memcheck | 24 tests, 0 failed; 0 errors; 0 bytes leaked (also 0 errors before the benchmark) |
+| pytest, `-m "not slow or cuda"` | **274 passed**, 0 skipped, 0 failed, 71 deselected, in 774.65 s. It includes the event-recorder check (logits bit-identical with and without a recorder), `test_bench.py`'s cuda tests (`llm_bench` in every mode and `run_bench.py` end to end on a tiny checkpoint) and the three fixes after section 19: no skips remain. |
+| `llm_generate --gpu` demo | exit 0 |
+| Venv step (per-command times, new in this run) | create 6 s; pip 0 s; torch 28 s; `requirements.txt` 173 s. The 24-minute step of section 19 did not recur. |
+
+**Measurement conditions (read these before the numbers).** `nvidia-smi` sampled GPU 0 every 200 ms during each `llm_bench` call (`bench_raw/smi_*.csv`).
+- **The GPU ran at its power cap.** Throttle reason `0x4` (software power cap) was set in 1507 of 1536 busy decode samples, 1455 of 1456 prefill and 871 of 876 breakdown. Median power was 68 W against the 70 W limit in every call.
+- **The SM clock settled below its maximum.** In the first tenth of the decode call its median was 1365 MHz. After that, every tenth of every call had a median between 1132 and 1305 MHz, and the median of each long call was 1170–1185 MHz. Brief dips reached 780–825 MHz.
+- **The memory clock did not move:** 5000 MHz in every busy sample. Temperature peaked at 79–81 °C.
+- **The D27 clock flag fired on decode, prefill and breakdown.** The rule (min < 0.9 × median over a whole call) catches the brief power-cap dips, so it flags every long call on this GPU. D28 replaces it.
+- **The bandwidth call had no busy samples.** It lasted 1 s and ran first, while the GPU was still cool; its clocks are unknown.
+- **The order of measurements affected two comparisons.**
+  - Decode at L = 128 ran first, partly in the higher-clock opening. Repeated at the end of the session (`decode_again`), it took **21.93 ms** (21.90–21.95) against **21.60 ms** (21.59–21.60): 1.5% slower.
+  - The recorder's overhead at L = 128 looks like 2.9% against the decode table (22.219 against 21.595 ms). Against `decode_again`, measured at the same settled clocks as the breakdown, it is 1.3% (22.219 against 21.93 ms). At L = 2016 it is 0.7% (49.720 against 49.361 ms).
+
+  D28 changes the method so that every row is measured at the same steady state.
+
+**Bandwidth ceiling** (1 GiB buffer, 20 repetitions, spec peak 320.1 GB/s from the memory clock and bus width):
+
+| Measure | GB/s median (min–max) | % of spec peak |
+|---|---|---|
+| Read-only `float4` kernel | 268.4 (267.7–269.0) | 83.9 |
+| Device-to-device `cudaMemcpy` (read + write) | 240.0 (232.2–241.1) | 75.0 |
+
+**Decode** (one sequence, greedy; per context, 5 warmup steps, then 5 repetitions of an untimed prefill plus 32 timed steps; median of the per-repetition medians, min–max of those medians). Compulsory bytes per step: 4.9433 GB of weights + 65,536 B per cached position (D27).
+
+| Context L | GPU ms/token | Wall ms/token | Tokens/s (wall) | Achieved GB/s | % of spec peak | % of read ceiling | CV (GPU) |
+|---|---|---|---|---|---|---|---|
+| 128 | 21.60 (21.59–21.60) | 22.08 (22.06–22.13) | 45.28 | 229.3 | 71.7 | 85.4 | 0.0002 |
+| 512 | 27.43 (27.29–27.52) | 27.92 (27.77–28.00) | 35.81 | 181.5 | 56.7 | 67.6 | 0.0033 |
+| 1024 | 35.01 (34.96–35.18) | 35.49 (35.42–35.66) | 28.17 | 143.1 | 44.7 | 53.3 | 0.0022 |
+| 2016 | 49.36 (49.33–49.43) | 49.85 (49.81–49.90) | 20.06 | 102.8 | 32.1 | 38.3 | 0.0007 |
+
+Wall time exceeds GPU time by 0.48–0.49 ms at every context (from the unrounded medians): the host side of a step (launches, the 128,256-logit copy and the host argmax).
+
+**Time to first token** (prefill of T tokens plus argmax; 1 warmup, 5 repetitions):
+
+| Prompt T | TTFT ms (wall), median (min–max) | GPU ms | Prompt tokens/s |
+|---|---|---|---|
+| 16 | 232.3 (232.3–232.4) | 231.9 | 68.9 |
+| 128 | 1820.8 (1820.5–1820.8) | 1820.4 | 70.3 |
+| 512 | 7309.8 (7308.5–7311.7) | 7309.4 | 70.0 |
+| 1024 | 14857.0 (14852.7–14863.8) | 14856.8 | 68.9 |
+| 2048 | 32013.6 (32007.5–32020.4) | 32013.8 | 64.0 |
+
+Prefill costs 14.2–14.5 ms per prompt token up to T = 1024 and 15.6 ms at T = 2048, where attention's share grows. The naive matmul (D24) reads every weight row once for each prompt row, so a prefill of T tokens costs about T decode steps.
+
+**Per-op breakdown** (event recorder, 8 steps × 5 repetitions; ms per step, summed over the 16 layers; the gaps between events include GPU idle time):
+
+| Op | L = 128: ms | % of step | L = 2016: ms | % of step |
+|---|---|---|---|---|
+| `attention` | 2.311 | 10.4 | 29.995 | 60.3 |
+| `down` | 4.112 | 18.5 | 4.096 | 8.2 |
+| `up` | 4.071 | 18.3 | 4.059 | 8.2 |
+| `gate` | 4.070 | 18.3 | 4.058 | 8.2 |
+| `lm_head` | 3.907 | 17.6 | 3.904 | 7.9 |
+| `q`, `o_proj` (each) | 1.082 | 4.9 | 1.071–1.074 | 2.2 |
+| `k`, `v` (each) | 0.325–0.326 | 1.5 | 0.316–0.317 | 0.6 |
+| everything else (12 ops) | 0.947 | 4.3 | 0.868 | 1.7 |
+| **Step (with recorder)** | **22.219** | | **49.720** | |
+| Matmuls together | 18.974 | 85.4 | 18.895 | 38.0 |
+
+The matmuls take the same time at both contexts; only attention grows with L. At L = 128 the matmuls stream the 4.94 GB of weights in 18.97 ms, 260.5 GB/s, 97% of the 268.4 GB/s read ceiling.
+
+**Cross-checks** (one decode step at L = 128, bracketed by `cudaProfilerStart/Stop`):
+- **nsys: ok** (`nsys_stats_decode_L128.txt`).
+  - **Kernel time:** 20.94 ms in 243 kernels; copies 0.085 ms. Against the 21.60 ms decode step, that leaves about 0.6 ms of GPU idle time between launches.
+  - **Matmul:** 113 launches (7 per layer + `lm_head`), 18.63 ms, 88.9% of kernel time.
+  - **Attention:** 16 launches, 1.94 ms. The recorder gives 2.31 ms, because its gaps include the idle time before each launch.
+- **ncu: blocked** by GPU counter permissions (`ERR_NVGPUCTRPERM`), as D27 anticipated. No DRAM byte counts.
+
+**Device memory:** the model and its 2048-position KV cache took 5172.0 MiB (`cudaMemGetInfo` before and after construction).
+
 ## Not yet measured
 
-- **Speed:** tokens/second, time to first token, per-token latency. Phase 2 (`bench/`) has not started. No timing in this file describes the engine.
-- **Memory:** peak host RAM of the engine process, and GPU memory. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
-- **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts.
-- **Hardware efficiency:** achieved memory bandwidth vs peak, Nsight profiles, the roofline.
+- **Speed:** our GPU engine is measured (section 20: decode, TTFT, breakdown, bandwidth ceiling), under conditions D28 tightens. Not yet measured: the CPU engine's speed, and any number under D28's steady-state method.
+- **Memory:** peak host RAM of the engine process. GPU memory of the model and cache is in section 20. The sizes in DESIGN.md (weights, KV cache) are computed from tensor shapes, not measured.
+- **Baselines:** HF PyTorch and llama.cpp speed on the same hardware and prompts (17b, D28).
+- **Hardware efficiency:** achieved bandwidth and an nsys profile are in section 20; ncu's DRAM byte counts are blocked on Kaggle. The roofline is Phase 5.
 - **CUDA kernels:** the launch check (D21), the embedding lookup (D22, bit-identical to the CPU; section 13), and the first fp32 kernels, RMSNorm and SiLU-multiply (D23, section 14). RMSNorm equals its fp32 model bit for bit and is within its derived bound on every case (section 15). So does the naive matmul (D24, section 16). RoPE and the GPU KV cache are bit-identical to the CPU ops, and `exp_rn` equals its model with a worst error of 0.94 ULP over every float in [−104, 88.72] (D25, section 17). The naive attention kernel equals its fp32 model bit for bit and is within its derived bound on every element, at most 0.151 of it on real layers (D25, section 18). Every naive Phase 1 kernel now has a GPU version, and the GPU forward pass that chains them equals its fp32 model (bitwise wiring check), meets D13's tolerances against HF, and generates the same greedy tokens as HF on the D17 cases (D26, section 19). No GPU speed results. The T4's peak bandwidth (sections 11, 13) is computed from its specs, not measured. The weight upload's load-time rate (section 13) is not a bandwidth benchmark.
 - **Long context:** the longest full forward pass tested is T = 101 tokens; the longest generation is a 92-token prompt plus 32 generated tokens. Attention alone was tested at position 2000 on random inputs. The full model has not been tested near the 2048-token cap.
 - **Sampling:** the generator, the filter and the sampler are tested (sections 6–8). Not measured: sampling quality over many prompts, and any comparison with HF's own sampled output, which uses different random numbers. The full Python suite has not been rerun on Windows since `a6e3ae6`; it ran in full on Linux at `94ef485` (section 10).
