@@ -56,6 +56,13 @@ void CpuModel::ensure_scratch(int T) {
   scratch_T_ = T;
 }
 
+void CpuModel::restore_cache(const KVCache& saved) {
+  require(saved.n_layers() == cache_.n_layers() && saved.max_seq() == cache_.max_seq() &&
+              saved.n_kv_heads() == cache_.n_kv_heads() && saved.head_dim() == cache_.head_dim(),
+          "restore_cache: the saved cache has different dimensions");
+  cache_ = saved;
+}
+
 void CpuModel::forward(const int32_t* tokens, int T, int start_pos, float* logits,
                        bool all_positions, const TraceFn& trace) {
   const ModelConfig& c = w_.config;

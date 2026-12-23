@@ -32,6 +32,13 @@ class CpuModel : public LanguageModel {
   int max_seq() const override { return cache_.max_seq(); }
   void reset() override { cache_.clear(); }  // start a new sequence
 
+  // A copy of the KV cache (its contents and length), and putting one back (D28): the
+  // CPU benchmark prefills once and restores the cache before each repetition, which is
+  // equivalent to prefilling again because forward() is deterministic. restore_cache
+  // requires a cache of the same dimensions (layers, max_seq, KV heads, head_dim).
+  KVCache save_cache() const { return cache_; }
+  void restore_cache(const KVCache& saved);
+
   // Runs tokens[0..T) at positions start_pos .. start_pos+T-1. Requires start_pos ==
   // cache().length() and start_pos + T <= max_seq(); T >= 1. logits: [T, vocab] if
   // all_positions, else [1, vocab] for the last token only. logits may be null (only

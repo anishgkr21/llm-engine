@@ -132,6 +132,28 @@ TEST(cpu_model_reset_starts_a_new_sequence) {
   CHECK(same_bits(first.data(), again.data(), V));
 }
 
+TEST(cpu_model_restored_cache_equals_a_new_prefill) {
+  // D28: the CPU benchmark prefills once, then restores the saved cache before each
+  // repetition. Decoding after a restore must equal decoding after a fresh prefill.
+  TinyModel tm;
+  const int V = tm.c.vocab_size;
+  llm::CpuModel m(tm.w, 32);
+  std::vector<float> row(V), want(size_t(3) * V), got(V);
+  m.forward(kTokens, 5, 0, row.data(), false);
+  const llm::KVCache saved = m.save_cache();
+  for (int pos = 5; pos < 8; ++pos) m.forward(kTokens + pos, 1, pos, &want[size_t(pos - 5) * V], false);
+  for (int rep = 0; rep < 2; ++rep) {
+    m.restore_cache(saved);
+    CHECK(m.cache().length() == 5);
+    for (int pos = 5; pos < 8; ++pos) {
+      m.forward(kTokens + pos, 1, pos, got.data(), false);
+      CHECK(same_bits(got.data(), &want[size_t(pos - 5) * V], V));
+    }
+  }
+  llm::CpuModel other(tm.w, 16);  // different max_seq
+  CHECK(throws_invalid_argument([&] { other.restore_cache(saved); }));
+}
+
 TEST(cpu_model_rejects_wrong_positions) {
   TinyModel tm;
   llm::CpuModel m(tm.w, 6);
