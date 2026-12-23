@@ -1168,3 +1168,18 @@ PNG files are written next to the summary and committed. The roofline is Phase 5
 - `bench/hf_bench.py`, `bench/llamacpp.py` (build, convert, run, parse), `bench/plot.py`.
 - `tools/kaggle/run.sh bench`: the two extra venvs and llama.cpp's build.
 - Tests: fast tests on synthetic outputs (window matching, flag, energy, llama-bench JSON and HF record parsing, the CPU backend end to end on a tiny checkpoint, save/restore bit-identity); cuda tests (`heat` mode, windows, `hf_bench.py` on a tiny checkpoint when torch has CUDA).
+
+**17b implementation notes** (where the code adds to or tightens the plan above):
+- **Threads.** OpenMP is used by `matmul` and `attention` only (`src/kernels/cpu_ops.cpp`). The CPU record carries `omp_max_threads`, `logical_cpus` (sysconf; MinGW 7.3 has no `std::thread`) and `OMP_NUM_THREADS`. run_bench sets `OMP_NUM_THREADS` to `os.cpu_count()`.
+- **One sampler for the session.** nvidia-smi writes every GPU to `bench_raw/smi.csv` for the whole session, rather than one file per call, so samples can be matched to any window afterwards. Its timestamps are local time, compared with the records' epoch seconds on the same machine.
+- **`llm_bench` details.**
+  - `--budget-s` takes fractions, so a test can reach the budget paths.
+  - JSON strings are now escaped. Windows paths had broken the records; Linux paths never showed it.
+  - The CPU cache is sized to the largest context plus steps.
+- **HF ordering.** `hf_bench.py` runs one prefill and two steps before its pre-heat, so first-call costs (cuBLAS handles, allocator growth) stay out of both the pre-heat and the timed runs. `hf_bench.py --device cpu` exists only so the fast suite can run the whole path with the main venv's CPU torch. On the tiny checkpoint, its greedy ids equal our CPU engine's.
+- **llama.cpp.** `run.sh` checks that the clone is at the pinned commit before building. It builds only the `llama-bench` target, keeps the configure, build and convert logs, and copies them to `bench_raw/`. The GGUF is deleted after the run.
+- **Robustness.**
+  - `timed()` in run.sh now keeps the command's exit status; before, it returned the `echo`'s.
+  - The summary prints "–" for a time that read as 0 ms (MinGW's clock on the tiny model) instead of dividing by it.
+  - The plots are drawn after the summary is written, and a plotting failure is logged, not fatal.
+- **Plots.** The dataviz skill's reference categorical palette, in a fixed order per system: ours blue, HF orange, llama.cpp aqua, llama.cpp FA yellow, CPU magenta. It was validated with the skill's script for adjacent pairs on white: no failing check. Four slots are below 3:1 contrast, so every series also has a legend entry and an end label in text ink, and summary.md is the table view. The control run is drawn dashed in ours' color: it is the same system.
