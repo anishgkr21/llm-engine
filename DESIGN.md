@@ -1055,3 +1055,116 @@ Approved 2026-12-22, before any benchmark code. Llama 3.2 1B in fp32 on one Kagg
 - **Quantization** removes bytes directly.
 
 Phase 5 tests these predictions against measurements.
+
+### D28. Steady-state method, the baselines (CPU engine, HF on CUDA torch, llama.cpp F32) and the plots (17b)
+
+**Why the method changes.** The first benchmark (RESULTS section 20, `22e71f0`) ran with the GPU at its 70 W power cap: throttle reason `0x4` in 98% of busy samples, and the SM clock settled near 1180 MHz after about a minute, against a 1590 MHz maximum. The memory clock stayed at 5000 MHz. Two effects followed:
+- The L = 128 decode row ran partly in the higher-clock first minute: 21.60 ms, against 21.93 ms when repeated at the end.
+- The recorder's apparent overhead mixed two clock states: 2.9% apparent, 1.3% at equal clocks.
+
+D27's clock flag (min < 0.9 × median over a whole call) fires on every brief power-cap dip, so it flagged every long call without separating real problems. Clocks cannot be locked on Kaggle (`nvidia-smi -lgc` needs root). And power-capped operation is how a 70 W T4 behaves under sustained load. So the measurement condition is defined as **"T4 at 70 W, steady state"**, and every system is measured in it.
+
+**Method (replaces D27's clock rule; everything else in D27 stands).**
+1. **Pre-heat.** Before each system's first timed measurement, `run_bench.py` runs a GPU load (`llm_bench heat`: decode steps in a loop) while sampling clocks. It stops once both conditions hold:
+   - at least 90 s have passed;
+   - the median SM clock of the last 10 s is within 15 MHz (one T4 clock step) of the median of the 10 s before.
+
+   The cap is 300 s; reaching it is logged, not fatal. HF's load takes longest (Python imports, the CUDA context, 5 GB of weights), so `hf_bench.py` loads the model first and then runs the pre-heat command itself. That leaves no idle gap. For `llm_bench` and llama-bench the gap is their model load from the page cache. Each also has its own warmup.
+2. **Clocks per row.** Every record carries the wall-clock (epoch) start and end of each timed window:
+   - a decode repetition's 32 steps;
+   - one prefill;
+   - the whole timed bandwidth loop;
+   - for llama-bench, the whole process (one invocation per row).
+
+   `run_bench.py` matches nvidia-smi samples to the windows, widened by 100 ms on each side so short windows catch one sample. For each row it reports the median SM clock, median power and maximum temperature of the busy samples (utilization ≥ 50%) in its windows.
+3. **The flag.** The session's steady-state SM clock is the median over every busy sample in every timed window of the session. A row is flagged when its own median is more than 10% from that value. Brief dips no longer flag anything; a row measured in a different clock state does.
+4. **Order, all GPU systems in one session.**
+   1. pre-heat;
+   2. bandwidth;
+   3. our GPU engine (decode, prefill, breakdown);
+   4. pre-heat, HF;
+   5. pre-heat, llama.cpp;
+   6. pre-heat, our GPU engine's decode again at all four contexts (the control);
+   7. bandwidth again;
+   8. the CPU engine;
+   9. nsys/ncu last (no timing is taken from them).
+
+   The control row shows whether the session drifted, which would affect every system.
+5. **One GPU.**
+   - The machine has two T4s, and llama.cpp splits layers across every visible GPU by default. Everything runs with `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0`, so CUDA's device 0 is nvidia-smi's index 0. llama-bench also gets `-sm none -mg 0`.
+   - The sampler reads both GPUs, and the summary reports GPU 1's busy-sample count. It must be 0.
+6. **Compute-bound phases.** HF's and llama.cpp's fp32 prefill run cuBLAS/ggml GEMMs, which are limited by the SM clock (Turing has no TF32). They also draw more power, so their clocks settle lower. That is the hardware at this power limit, not unfairness. Each row reports its clock and power, and the write-up limits TTFT conclusions to "T4 at 70 W".
+7. **Bandwidth ceiling in steady state.** It is measured after the first pre-heat and again at the end. Each measurement uses 300 repetitions, about 4 s, so the sampler covers it; D27 used 20 repetitions in about 0.3 s.
+8. **Energy.** Joules per token = (mean power of the row's busy samples) × (median wall seconds per token); for TTFT, joules per prompt. nvidia-smi's `power.draw` may be averaged over about 1 s on this driver, so windows shorter than that are smeared. The column is labelled as an estimate from sampled power, not a meter reading.
+
+**Our CPU engine** (decode at L = 128 and 512, TTFT at T = 16 and 128).
+- **Threads.** `matmul` (output rows) and `attention` ((row, head) pairs) use OpenMP; the other ops are serial (D11). Results are identical for any thread count. The run sets `OMP_NUM_THREADS=$(nproc)`. The record carries `omp_get_max_threads()`, `hardware_concurrency()` and the environment variable. It is labelled as our reference engine: double accumulation, no SIMD work. It is not an optimized CPU baseline.
+- **`llm_bench --backend cpu`.**
+  - `bench.cpp` now builds without CUDA too. The CPU build has the `decode` and `prefill` modes only, timed with `steady_clock`; records have `wall_ms` and no `gpu_ms`.
+  - The CUDA build has both backends.
+  - Building on the dev PC lets the fast suite test the CPU path.
+- **Prefill once, restore before each repetition.** `CpuModel` gains `KVCache save_cache() const` and `void restore_cache(const KVCache&)`, with the same dimensions required. Per context:
+  1. one prefill;
+  2. save the cache and the first token;
+  3. warmup steps, then restore;
+  4. each repetition: restore, then 32 timed steps.
+
+  Restoring is equivalent to prefilling again, because the forward pass is deterministic. A test checks it bit for bit.
+- **Time budget.** `--budget-s` (2700 s for the run). Before each repetition, if the budget is spent, the record keeps the repetitions done and sets `budget_hit`. Configurations not started are written as `{"skipped": "time budget"}`. The summary prints both as such.
+- The CPU model's cache is sized to the largest context plus steps (544 positions), not 2048.
+
+**HF on CUDA torch** (`bench/hf_bench.py`, run in its own venv).
+- **Venv** `$LLM_WORK/venv-hf`:
+  - `torch==2.15.0` from `https://download.pytorch.org/whl/cu132`. 2.15.0 is published for cu132 and cu134 only, and the Kaggle driver (580) is CUDA 13.0. CUDA 13 minor-version compatibility should let cu132 run there.
+  - `transformers==5.27.1` and the pins it needs from `requirements.txt` (same versions as the main venv).
+  - The install runs under `timeout 900`.
+- **Startup check.** `torch.cuda.is_available()`, `sm_75` in `torch.cuda.get_arch_list()`, and a 64×64 matmul on `cuda:0` that matches the CPU.
+- **Fallback.** If the install times out or the check fails, a venv with `--system-site-packages` on Kaggle's interpreter is used, with `transformers==5.27.1` installed if missing. The record carries `torch.__version__`, `torch.version.cuda`, transformers' version and which path ran.
+- **Model:** the pinned snapshot, `torch_dtype=float32`, `attn_implementation="sdpa"`, `inference_mode`, `cuda:0`. `torch.backends.cuda.matmul.allow_tf32 = False` and the cuDNN equivalent are set explicitly and recorded.
+- **Decode** uses the same protocol as `llm_bench decode`: the same prompt ids, untimed prefill, 5 warmup steps per context, 5 repetitions of prefill plus 32 timed steps.
+  - Each step feeds the previous token with `past_key_values` (HF's default `DynamicCache`).
+  - GPU time: CUDA events around the forward. Wall time: `perf_counter` around forward, argmax and `.item()`, after a `synchronize` before the step.
+  - Static cache and `torch.compile` are out of scope.
+- **TTFT:** a forward of T tokens with `logits_to_keep=1` (our prefill also computes only the last row's logits), then argmax and `.item()`. 1 warmup, 5 repetitions.
+- **Memory:** `torch.cuda.max_memory_allocated()` and `memory_reserved()`.
+- **Sanity check (reported, not gated).** `llm_bench decode` records the first repetition's generated ids, and so does HF. The summary reports the first step at which they differ at each context. The prompts are pseudo-random ids, so near-ties can make them differ legitimately.
+
+**llama.cpp F32** (tag `b13665`, commit `868803eb50d0c014f8c68a6ab94a877e90920416`).
+- **Build:** `cmake -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DGGML_NATIVE=OFF -DLLAMA_CURL=OFF`, target `llama-bench` only. The build time is logged.
+- **GGUF:** `convert_hf_to_gguf.py --outtype f32`, from the same pinned snapshot. It runs in a third venv, `venv-gguf`, from the tag's own `requirements/requirements-convert_hf_to_gguf.txt`, because that file pins transformers 4.57.6 against our 5.27.1.
+- **Runs**, one invocation per row so each row has its own clock window:
+  - `llama-bench -o json -ngl 99 -sm none -mg 0 -ctk f32 -ctv f32 -fa 0 -r 5`;
+  - TTFT: `-p T -n 0` for T in 16, 128, 512, 1024, 2048;
+  - decode: `-p 0 -n 32 -d L` for L in 128, 512, 1024, 2016.
+- **What llama-bench times.**
+  - The depth prefill is untimed and cached between repetitions.
+  - Generation feeds random ids and synchronizes after each token, with no host sampling.
+  - It runs one warmup by default.
+  - `samples_ns` gives one time per repetition. Per-token ms is samples_ns ÷ n_gen; TTFT is the prompt run's time.
+- **KV cache.** llama.cpp's default is f16, which would halve its KV bytes; `-ctk f32 -ctv f32` matches ours.
+- **Flash-attention row.** FA is off for the main row. A decode row with `-fa 1` is tried at the same depths. It is kept only if llama-bench exits 0, labelled with every log line mentioning flash attention or device assignment. Otherwise "not supported with an f32 KV cache" is recorded.
+- **Failures.** A failing build, conversion or run is logged and its rows are marked failed. The rest of the session continues.
+
+**Timing definitions compared.** Wall time per token is the primary decode figure for all systems:
+- ours: forward, the logits copy and the host argmax;
+- HF: forward, the device argmax and `.item()`;
+- llama.cpp: decode plus synchronize, with no sampling.
+
+The write-up states these differences. Achieved bandwidth uses the same compulsory bytes for every GPU system: 4.9433 GB + 65,536 B per cached position, all fp32. Extra traffic a system adds, such as `DynamicCache` copying the cache each step, shows up as lower achieved bandwidth.
+
+**Plots** (`bench/plot.py`, matplotlib 3.11.2 pinned; drawn from `summary.json` only):
+1. decode tokens/s against context, every system; the CPU in its own panel;
+2. achieved GB/s against context, with the spec peak and the steady-state read ceiling as lines;
+3. TTFT against prompt length, log-log;
+4. our per-op breakdown at L = 128 and 2016 as stacked bars.
+
+PNG files are written next to the summary and committed. The roofline is Phase 5.
+
+**Files.**
+- `src/cli/bench.cpp`: backends, `heat` mode, windows, ids, budget.
+- `src/model/cpu_model.{h,cpp}`: save/restore.
+- `bench/clocks.py`: sampler, pre-heat, window matching.
+- `bench/run_bench.py`: the order, the new summary.
+- `bench/hf_bench.py`, `bench/llamacpp.py` (build, convert, run, parse), `bench/plot.py`.
+- `tools/kaggle/run.sh bench`: the two extra venvs and llama.cpp's build.
+- Tests: fast tests on synthetic outputs (window matching, flag, energy, llama-bench JSON and HF record parsing, the CPU backend end to end on a tiny checkpoint, save/restore bit-identity); cuda tests (`heat` mode, windows, `hf_bench.py` on a tiny checkpoint when torch has CUDA).
